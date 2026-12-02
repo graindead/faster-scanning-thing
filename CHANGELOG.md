@@ -1,0 +1,13 @@
+# Changelog
+
+## v1.0.0
+
+First release, for Clone Hero v1.1.0.6161.
+
+- Full scans are about 2.5× faster (102 s down to about 41 s on a 31,000-chart library), with a
+  song cache that's identical byte for byte.
+- Pooled objects are made directly instead of through reflection, and empty pools skip their locks.
+- `song.ini` and chart files are read ahead on a background thread.
+- Chart MD5s use Windows' built-in MD5.
+- The `.chart` reader's text matching skips a slow generic code path.
+- File timestamps for the song cache are fetched in parallel.

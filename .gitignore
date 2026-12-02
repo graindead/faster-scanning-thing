@@ -1,0 +1,7 @@
+*.obj
+*.exp
+*.lib
+*.map
+*.dll
+*.pdb
+FST.log

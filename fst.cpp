@@ -1,0 +1,841 @@
+// Faster Scanning Thing (FST): makes Clone Hero's full song scan faster without changing what it produces.
+//
+// Loads as winhttp.dll (every export forwards to the system copy), waits for
+// GameAssembly.dll, checks it is the exact build this was written against
+// (Clone Hero v1.1.0.6161), checks the bytes at every place it patches, and
+// only then patches. Each speedup switches itself off if its code doesn't match.
+//
+// What it changes, all on the game's own scan thread, in the game's own order:
+//   1. Object pool: new objects are made directly instead of through
+//      Activator.CreateInstance (reflection); empty-pool lookups skip the lock;
+//      the pool's Get has a fast path for the common "nothing to reuse" case.
+//   2. Chart MD5: computed with Windows' BCrypt instead of the managed MD5.
+//   3. File prefetch: a background thread reads song.ini and chart files a
+//      little ahead of the scan; the game gets the same bytes from memory.
+//   4. StartsWith<char>: the .chart parser's prefix checks skip the slow
+//      shared-generic code path.
+//   5. Song cache write: file timestamps are fetched in parallel just before
+//      the game asks for them one by one.
+// The song cache it produces is byte-for-byte the same as without the mod.
+
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "user32.lib")
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include "forwards.h"
+
+static const char* kVersion = "1.0.0";
+
+// ---------------------------------------------------------------- build pin
+// Clone Hero v1.1.0.6161-final GameAssembly.dll
+static constexpr uint32_t kTimeDateStamp = 0x6af745a7;
+static constexpr uint32_t kSizeOfImage = 0x4578000;
+
+// In ObjectPool<object>.Get (RVA 0x1024f30): call System.Activator.CreateInstance<object>(MethodInfo*)
+static constexpr uintptr_t RVA_PoolCreateCall = 0x10250b2;
+static constexpr uintptr_t RVA_ActivatorCreate = 0x63b900;
+static constexpr uintptr_t RVA_ScanLoop = 0xca610;  // full-scan folder loop, only used for the log line
+static const uint8_t kScanLoopPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08};
+
+// Per-thread pool (ObjectPool<T>.ThreadPool, shared <object> code):
+//   +0x10 int max, +0x18 List<T> items, +0x20 object lock, +0x28 int count
+// TryTake: lock; if count > 0 pop last. TrySteal: TryEnter lock; same.
+// Both start with *out = null and return false when count is 0.
+static constexpr uintptr_t RVA_PoolTryTake = 0xffc090;   // bool (ThreadPool*, T* out, MI*)
+static constexpr uintptr_t RVA_PoolTrySteal = 0xffbda0;  // bool (ThreadPool*, T* out, MI*)
+static const uint8_t kTryTakePrologue[7] = {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18};
+static const uint8_t kTryStealPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
+static constexpr size_t kPoolCount = 0x28;
+
+// In the chart-hash helper (RVA 0x20e1190: using var md5 = MD5.Create(); Set(md5.ComputeHash(data, 0, count))):
+// call HashAlgorithm.ComputeHash(byte[], int, int) -> byte[]
+static constexpr uintptr_t RVA_HashComputeCall = 0x20e1208;
+static constexpr uintptr_t RVA_ComputeHash = 0x19c9df0;
+
+// ---------------------------------------------------------------- il2cpp
+struct Il2CppObject { void* klass; void* monitor; };
+struct Il2CppArray { Il2CppObject obj; void* bounds; uintptr_t max_length; };
+static constexpr size_t kArrayData = 0x20;
+using CreateFn = Il2CppObject* (*)(void* mi);
+using CtorFn = void (*)(Il2CppObject*, void* mi);
+using ScanLoopFn = void (*)(Il2CppObject*, void*);
+
+static struct {
+    Il2CppObject* (*object_new)(void* klass);
+    void* (*class_from_il2cpp_type)(void* type);
+    void* (*class_get_method_from_name)(void* klass, const char* name, int argc);
+    void* (*method_get_class)(void* method);
+    bool (*class_is_abstract)(void* klass);
+    bool (*class_is_valuetype)(void* klass);
+    const char* (*class_get_name)(void* klass);
+} il2cpp;
+
+static uintptr_t g_base;
+static CreateFn game_ActivatorCreate;
+static ScanLoopFn orig_ScanLoop;
+using PoolTakeFn = bool (*)(Il2CppObject*, Il2CppObject**, void*);
+static PoolTakeFn orig_TryTake, orig_TrySteal;
+
+// ---------------------------------------------------------------- logging
+static FILE* g_log;
+static std::mutex g_logMutex;
+static void logf(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (!g_log) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
+    fputc('\n', g_log); fflush(g_log);
+}
+
+// ---------------------------------------------------------------- fast create
+struct TypeInfo {
+    void* klass = nullptr;  // null: always use Activator for this generic instance
+    void* ctor = nullptr;   // MethodInfo* of klass's own parameterless .ctor
+    CtorFn ctorPtr = nullptr;
+};
+
+static SRWLOCK g_typesLock = SRWLOCK_INIT;
+static std::unordered_map<void*, TypeInfo> g_types;  // key: Activator.CreateInstance<T> MethodInfo*
+
+struct TlsEntry { void* mi; TypeInfo info; };
+static constexpr int kTlsSlots = 64;
+static thread_local TlsEntry t_cache[kTlsSlots];
+
+static std::atomic<uint64_t> g_fast{0}, g_slow{0};
+
+// Activator.CreateInstance<T> reads typeof(T) from method->rgctx_data[0].
+static void* type_arg_class(void* mi) {
+    void** rgctx = *(void***)((uint8_t*)mi + 0x38);
+    if (!rgctx || !rgctx[0]) return nullptr;
+    return il2cpp.class_from_il2cpp_type(rgctx[0]);
+}
+
+static TypeInfo learn(void* mi, Il2CppObject* made) {
+    TypeInfo ti;
+    void* k = type_arg_class(mi);
+    if (!k || !made || made->klass != k || il2cpp.class_is_abstract(k) || il2cpp.class_is_valuetype(k)) return ti;
+    void* ctor = il2cpp.class_get_method_from_name(k, ".ctor", 0);
+    if (!ctor || il2cpp.method_get_class(ctor) != k) return ti;
+    auto ptr = *(CtorFn*)ctor;  // MethodInfo.methodPointer
+    if (!ptr) return ti;
+    ti.klass = k; ti.ctor = ctor; ti.ctorPtr = ptr;
+    return ti;
+}
+
+static Il2CppObject* fast_create(void* mi) {
+    TlsEntry& e = t_cache[((uintptr_t)mi >> 4) % kTlsSlots];
+    if (e.mi != mi) {
+        AcquireSRWLockShared(&g_typesLock);
+        auto it = g_types.find(mi);
+        bool known = it != g_types.end();
+        TypeInfo ti = known ? it->second : TypeInfo{};
+        ReleaseSRWLockShared(&g_typesLock);
+        if (!known) {
+            // First time for this type: let the game do it (runs the class's
+            // static constructor, reports errors the normal way), then learn.
+            Il2CppObject* o = game_ActivatorCreate(mi);
+            ti = learn(mi, o);
+            AcquireSRWLockExclusive(&g_typesLock);
+            g_types.emplace(mi, ti);
+            ReleaseSRWLockExclusive(&g_typesLock);
+            const char* n = il2cpp.class_get_name && o ? il2cpp.class_get_name(o->klass) : "?";
+            logf("pool type %s: %s", n, ti.klass ? "fast" : "left to Activator");
+            e.mi = mi; e.info = ti;
+            g_slow++;
+            return o;
+        }
+        e.mi = mi; e.info = ti;
+    }
+    if (!e.info.klass) { g_slow++; return game_ActivatorCreate(mi); }
+    Il2CppObject* o = il2cpp.object_new(e.info.klass);
+    e.info.ctorPtr(o, e.info.ctor);
+    g_fast.store(g_fast.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // log-only count, no lock prefix
+    return o;
+}
+
+// ---------------------------------------------------------------- pool Get fast path
+// ObjectPool<T>.Get (shared <object> code, RVA 0x1024f30), from its disassembly:
+//   if (Volatile.Read(disposed@0x38)) throw ObjectDisposedException
+//   own = threadLocal@0x10 .Value
+//   if (own.TryTake(out x)) return x
+//   pools = pools@0x18
+//   if (pools.Length > 1) {
+//     i = Interlocked.Increment(ref s_next) % pools.Length
+//     v = pools[i]; if (v == threadLocal.Value) v = pools[(i + 1) % pools.Length]
+//     if (v.TrySteal(out x)) return x
+//   }
+//   return Activator.CreateInstance<T>()
+// The fast path below handles only the common case where both pools are
+// empty: it advances s_next exactly as the game would, then creates the
+// object. Anything else (non-empty pool, disposed, nulls, counter near
+// overflow, class not initialised) runs the game's own Get.
+static constexpr uintptr_t RVA_PoolGet = 0x1024f30;
+static const uint8_t kPoolGetPrologue[8] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x20};
+using PoolGetFn = Il2CppObject* (*)(Il2CppObject*, void*);
+using TlGetFn = Il2CppObject* (*)(Il2CppObject*, void*);
+static PoolGetFn orig_PoolGet;
+static TlGetFn game_TlGetValue;
+static uint32_t (*p_gchandle_new)(Il2CppObject*, bool);
+static constexpr uintptr_t RVA_TlGetValue = 0xb24c90;
+
+struct OwnEntry { Il2CppObject* outer; Il2CppObject* inner; };
+static thread_local OwnEntry t_own[64];
+static SRWLOCK g_pinLock = SRWLOCK_INIT;
+static std::unordered_map<Il2CppObject*, uint32_t> g_pinned;  // outer pools kept alive so cached addresses stay valid
+static std::atomic<uint64_t> g_getFast{0}, g_getOrig{0};
+
+template <class T> static inline T at(const void* p, size_t off) { return *(T*)((const uint8_t*)p + off); }
+
+static Il2CppObject* hk_PoolGet(Il2CppObject* outer, void* mi) {
+    if (!outer || at<volatile uint8_t>(outer, 0x38)) goto slow;
+    {
+        void** rgctx = at<void**>(at<void*>(mi, 0x20), 0xc0);
+        OwnEntry& e = t_own[((uintptr_t)outer >> 4) & 63];
+        Il2CppObject* own;
+        if (e.outer == outer) {
+            own = e.inner;
+        } else {
+            Il2CppObject* tl = at<Il2CppObject*>(outer, 0x10);
+            if (!tl) goto slow;
+            own = game_TlGetValue(tl, rgctx[0x60 / 8]);
+            if (!own) goto slow;
+            AcquireSRWLockShared(&g_pinLock);
+            bool pinned = g_pinned.count(outer) != 0;
+            ReleaseSRWLockShared(&g_pinLock);
+            if (!pinned) {
+                AcquireSRWLockExclusive(&g_pinLock);
+                if (!g_pinned.count(outer)) g_pinned.emplace(outer, p_gchandle_new(outer, false));
+                ReleaseSRWLockExclusive(&g_pinLock);
+            }
+            e.outer = outer; e.inner = own;
+        }
+        if (at<volatile int32_t>(own, kPoolCount) > 0) goto slow;
+        Il2CppArray* pools = at<Il2CppArray*>(outer, 0x18);
+        if (!pools) goto slow;
+        int32_t len = (int32_t)pools->max_length;
+        if (len > 1) {
+            void* cls = at<void*>(at<void*>(at<void*>(rgctx[0x98 / 8], 0x20), 0xc0), 0xf8);
+            if (!cls || !(at<uint8_t>(cls, 0x135) & 1)) goto slow;
+            volatile LONG* next = at<volatile LONG*>(cls, 0xb8);
+            if (!next) goto slow;
+            auto** slots = (Il2CppObject**)((uint8_t*)pools + kArrayData);
+            for (;;) {
+                LONG c = *next;
+                if (c < 0 || c >= 0x7fff0000) goto slow;
+                int32_t i = (int32_t)((c + 1) % len);
+                Il2CppObject* v = slots[i];
+                if (v == own) v = slots[(i + 1) % len];
+                if (!v || at<volatile int32_t>(v, kPoolCount) > 0) goto slow;
+                if (InterlockedCompareExchange(next, c + 1, c) == c) break;
+            }
+        }
+        g_getFast.store(g_getFast.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return fast_create(rgctx[0xa0 / 8]);
+    }
+slow:
+    g_getOrig.fetch_add(1, std::memory_order_relaxed);
+    return orig_PoolGet(outer, mi);
+}
+
+// ---------------------------------------------------------------- empty-pool shortcut
+// Reading count == 0 without the lock gives the same answer the locked check
+// would have given at that instant (an aligned int read is atomic on x64), so
+// skipping the lock when the pool is empty is just an earlier interleaving.
+// Non-empty pools go through the game's own locked code.
+static std::atomic<uint64_t> g_poolNonEmpty{0};
+static bool hk_TryTake(Il2CppObject* self, Il2CppObject** out, void* mi) {
+    if (self && *(volatile int32_t*)((uint8_t*)self + kPoolCount) <= 0) { *out = nullptr; return false; }
+    g_poolNonEmpty.fetch_add(1, std::memory_order_relaxed);
+    return orig_TryTake(self, out, mi);
+}
+static bool hk_TrySteal(Il2CppObject* self, Il2CppObject** out, void* mi) {
+    if (self && *(volatile int32_t*)((uint8_t*)self + kPoolCount) <= 0) { *out = nullptr; return false; }
+    g_poolNonEmpty.fetch_add(1, std::memory_order_relaxed);
+    return orig_TrySteal(self, out, mi);
+}
+
+// ---------------------------------------------------------------- file prefetch
+// During a full scan the game reads, per song folder and on the scan thread:
+//   song.ini   via ReadAllText  (RVA 0x54f80: open, read all, detect BOM, Encoding.GetString)
+//   the chart  via ReadAllBytes (RVA 0x56820: open, read all)
+// and later MD5s the chart bytes (taken from its FileCache).
+// A background thread walks the scanner's folder set in the same order the
+// game does, a bounded distance ahead, and reads song.ini / notes.mid /
+// notes.chart into memory (MD5ing charts). When the game asks for one of
+// those exact paths, it gets the same bytes without touching the disk;
+// ReadAllText still decodes them with the game's own BOM detection and
+// Encoding.GetString. Each prefetched file is handed out once; any second
+// read, any file the prefetcher didn't read cleanly, and anything outside a
+// full scan goes to the game's own code. The MD5 shortcut is used only when
+// the bytes being hashed compare equal (memcmp) to the prefetched chart.
+struct Il2CppString { Il2CppObject obj; int32_t length; char16_t chars[1]; };
+struct ByteSpan { const uint8_t* ptr; int32_t len; };
+struct EncodingInfoRet { Il2CppObject* encoding; int32_t preamble; int32_t pad; };
+
+static constexpr uintptr_t RVA_Collect = 0xc5250;      // void (Scanner*, MI*): fills the folder set
+static const uint8_t kCollectPrologue[5] = {0x48, 0x89, 0x4c, 0x24, 0x08};
+static constexpr size_t kScannerPathSet = 0x90;        // HashSet<string>
+static constexpr uintptr_t RVA_ReadAllText = 0x54f80;  // string (string path, MI*)
+static const uint8_t kReadAllTextPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
+static constexpr uintptr_t RVA_ReadAllBytes = 0x56820; // byte[] (string path, MI*)
+static const uint8_t kReadAllBytesPrologue[11] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00};
+static constexpr uintptr_t RVA_DetectEncoding = 0x4d170; // EncodingInfoRet* (EncodingInfoRet* ret, ByteSpan*, MI*)
+static constexpr uintptr_t RVA_EncodingGetString = 0x19b45f0; // string (Encoding*, ByteSpan*, MI*)
+
+using CollectFn = void (*)(Il2CppObject*, void*);
+using ReadTextFn = Il2CppString* (*)(Il2CppString*, void*);
+using ReadBytesFn = Il2CppArray* (*)(Il2CppString*, void*);
+using DetectFn = EncodingInfoRet* (*)(EncodingInfoRet*, ByteSpan*, void*);
+using GetStringFn = Il2CppString* (*)(Il2CppObject*, ByteSpan*, void*);
+static CollectFn orig_Collect;
+static ReadTextFn orig_ReadAllText;
+static ReadBytesFn orig_ReadAllBytes;
+static DetectFn game_DetectEncoding;
+static GetStringFn game_GetString;
+static Il2CppArray* (*p_array_new)(void* elemClass, uintptr_t n);
+static void* (*p_get_corlib)();
+static void* (*p_class_from_name)(void* image, const char* ns, const char* name);
+static void* g_byteClass;
+
+struct PfFile {
+    int idx = 0;
+    bool chart = false;
+    std::vector<uint8_t> data;
+    uint8_t md5[16];
+};
+struct Prefetch {
+    std::vector<std::u16string> folders;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::unordered_map<std::u16string, std::unique_ptr<PfFile>> files;
+    std::deque<std::pair<int, std::u16string>> order;
+    size_t bytes = 0;
+    int consumer = -1;   // highest folder index the game has asked about
+    bool stop = false;
+    std::thread th;
+    std::atomic<uint64_t> textHits{0}, bytesHits{0}, md5Hits{0}, misses{0};
+};
+static std::atomic<Prefetch*> g_pf{nullptr};
+static thread_local bool t_inScanLoop = false;
+static thread_local std::unique_ptr<PfFile> t_lastChart;  // chart last served to ReadAllBytes (for the MD5 compare)
+static constexpr int kAheadFolders = 64;
+static constexpr size_t kMaxBytes = 256u << 20;
+
+static std::u16string pf_key(const char16_t* s, size_t n) {
+    std::u16string k(s, n);
+    for (auto& c : k) if (c == u'/') c = u'\\';
+    if (!k.empty()) CharLowerBuffW((LPWSTR)k.data(), (DWORD)k.size());
+    return k;
+}
+
+static bool read_whole(const std::u16string& path, std::vector<uint8_t>& out) {
+    HANDLE h = CreateFileW((LPCWSTR)path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz;
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (64ll << 20);
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        size_t got = 0;
+        while (ok && got < out.size()) {
+            DWORD n = 0;
+            ok = ReadFile(h, out.data() + got, (DWORD)(out.size() - got), &n, nullptr) && n > 0;
+            got += n;
+        }
+        // the file must end where its size said it does
+        uint8_t extra; DWORD n2 = 1;
+        if (ok && ReadFile(h, &extra, 1, &n2, nullptr) && n2 != 0) ok = false;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+static bool ends_with_i(const std::u16string& s, const char16_t* suf) {
+    size_t n = std::char_traits<char16_t>::length(suf);
+    return s.size() >= n && pf_key(s.data() + s.size() - n, n) == suf;
+}
+
+static void pf_worker(Prefetch* p) {
+    for (int i = 0; i < (int)p->folders.size(); i++) {
+        {
+            std::unique_lock<std::mutex> lk(p->mu);
+            p->cv.wait(lk, [&] { return p->stop || (i <= p->consumer + kAheadFolders && p->bytes < kMaxBytes); });
+            if (p->stop) return;
+            while (!p->order.empty() && p->order.front().first < p->consumer - 2) {
+                auto it = p->files.find(p->order.front().second);
+                if (it != p->files.end()) { p->bytes -= it->second->data.size(); p->files.erase(it); }
+                p->order.pop_front();
+            }
+        }
+        const std::u16string& folder = p->folders[i];
+        if (ends_with_i(folder, u".sng") || ends_with_i(folder, u".srb")) continue;
+        std::u16string pattern = folder + u"\\*";
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (fh == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::u16string name = pf_key((const char16_t*)fd.cFileName, wcslen(fd.cFileName));
+            bool chart = name == u"notes.mid" || name == u"notes.chart";
+            if (!chart && name != u"song.ini") continue;
+            std::u16string path = folder + u"\\" + (const char16_t*)fd.cFileName;
+            auto f = std::make_unique<PfFile>();
+            f->idx = i; f->chart = chart;
+            if (!read_whole(path, f->data)) continue;
+            if (chart && BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, f->data.data(), (ULONG)f->data.size(), f->md5, 16) != 0) continue;
+            std::u16string key = pf_key(path.data(), path.size());
+            std::lock_guard<std::mutex> lk(p->mu);
+            p->bytes += f->data.size();
+            auto old = p->files.find(key);
+            if (old != p->files.end()) { p->bytes -= old->second->data.size(); }
+            p->files[key] = std::move(f);
+            p->order.emplace_back(i, key);
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+}
+
+// Hand out a prefetched file once (removes it).
+static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
+    if (!path || path->length <= 0) return nullptr;
+    std::u16string key = pf_key(path->chars, (size_t)path->length);
+    std::unique_ptr<PfFile> f;
+    {
+        std::lock_guard<std::mutex> lk(p->mu);
+        auto it = p->files.find(key);
+        if (it == p->files.end()) { p->misses++; return nullptr; }
+        f = std::move(it->second);
+        p->files.erase(it);
+        p->bytes -= f->data.size();
+        if (f->idx > p->consumer) p->consumer = f->idx;
+    }
+    p->cv.notify_all();
+    return f;
+}
+
+static void pf_start(Il2CppObject* scanner) {
+    auto* set = at<Il2CppObject*>(scanner, kScannerPathSet);
+    if (!set) return;
+    // HashSet<string>: _slots 0x18, _count 0x20, _lastIndex 0x24; slot = {int hashCode; int next; string value}
+    auto* slotsArr = at<Il2CppArray*>(set, 0x18);
+    int32_t count = at<int32_t>(set, 0x20), lastIndex = at<int32_t>(set, 0x24);
+    if (!slotsArr || lastIndex < 0 || (uintptr_t)lastIndex > slotsArr->max_length) { logf("prefetch: unexpected HashSet layout; off"); return; }
+    struct HSlot { int32_t hashCode; int32_t next; Il2CppString* value; };
+    auto* hs = (HSlot*)((uint8_t*)slotsArr + kArrayData);
+    auto* p = new Prefetch();
+    for (int32_t i = 0; i < lastIndex; i++)
+        if (hs[i].hashCode >= 0 && hs[i].value) p->folders.emplace_back(hs[i].value->chars, (size_t)hs[i].value->length);
+    if ((int32_t)p->folders.size() != count) { logf("prefetch: walked %zu of %d paths; off", p->folders.size(), count); delete p; return; }
+    if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
+    p->th = std::thread(pf_worker, p);
+    g_pf = p;
+    logf("prefetch: started for %zu folders", p->folders.size());
+}
+
+static void pf_stop() {
+    Prefetch* p = g_pf.exchange(nullptr);
+    if (!p) return;
+    { std::lock_guard<std::mutex> lk(p->mu); p->stop = true; }
+    p->cv.notify_all();
+    p->th.join();
+    t_lastChart.reset();
+    logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu",
+         (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
+         (unsigned long long)p->misses);
+    delete p;
+}
+
+static void hk_Collect(Il2CppObject* self, void* mi) {
+    orig_Collect(self, mi);
+    if (t_inScanLoop && !g_pf) pf_start(self);
+}
+
+static Il2CppString* hk_ReadAllText(Il2CppString* path, void* mi) {
+    Prefetch* p = g_pf.load(std::memory_order_acquire);
+    if (!p || !t_inScanLoop) return orig_ReadAllText(path, mi);
+    auto f = pf_take(p, path);
+    if (!f) return orig_ReadAllText(path, mi);
+    ByteSpan all{f->data.data(), (int32_t)f->data.size()};
+    EncodingInfoRet det{};
+    EncodingInfoRet* r = game_DetectEncoding(&det, &all, nullptr);
+    if (!r || !r->encoding || r->preamble < 0 || r->preamble > all.len) return orig_ReadAllText(path, mi);
+    ByteSpan body{all.ptr + r->preamble, all.len - r->preamble};
+    Il2CppString* s = game_GetString(r->encoding, &body, nullptr);
+    p->textHits++;
+    return s;
+}
+
+static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
+    Prefetch* p = g_pf.load(std::memory_order_acquire);
+    if (!p || !t_inScanLoop || !g_byteClass) return orig_ReadAllBytes(path, mi);
+    auto f = pf_take(p, path);
+    if (!f) return orig_ReadAllBytes(path, mi);
+    Il2CppArray* a = p_array_new(g_byteClass, f->data.size());
+    if (!a) return orig_ReadAllBytes(path, mi);
+    memcpy((uint8_t*)a + kArrayData, f->data.data(), f->data.size());
+    p->bytesHits++;
+    if (f->chart) t_lastChart = std::move(f);
+    return a;
+}
+
+// ---------------------------------------------------------------- StartsWith<char>
+// The .chart parser calls MemoryExtensions.StartsWith<char>(ReadOnlySpan<char>,
+// ReadOnlySpan<char>), which in this build runs the fully shared generic body
+// (RVA 0x2c79f60). For char that body is: IsTypeComparableAsBytes<char> (true,
+// size 2) -> value.Length > span.Length ? false : SequenceEqual(bytes, value.Length * 2).
+// We do that compare directly when the call is for StartsWith<char> (its
+// MethodInfo is in the metadata slot at RVA 0x3d22bf8); any other
+// instantiation goes to the original.
+struct SpanArg { const uint8_t* ptr; int32_t len; int32_t pad; };
+static constexpr uintptr_t RVA_SharedStartsWith = 0x2c79f60;
+static constexpr uintptr_t RVA_StartsWithCharMI = 0x3d22bf8;
+static const uint8_t kSharedStartsWithPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
+using StartsWithFn = bool (*)(SpanArg*, SpanArg*, void*);
+static StartsWithFn orig_StartsWith;
+static void* volatile* g_startsWithCharMI;
+static bool hk_StartsWith(SpanArg* span, SpanArg* value, void* mi) {
+    if (mi && mi == *g_startsWithCharMI) {
+        if (value->len > span->len) return false;
+        return memcmp(span->ptr, value->ptr, (size_t)value->len * 2) == 0;
+    }
+    return orig_StartsWith(span, value, mi);
+}
+
+// ---------------------------------------------------------------- song cache write: parallel stat
+// After a scan the game writes songcache.bin (RVA 0xc97b0). For every entry
+// in its song list it makes FileInfo(IniPath) and FileInfo(ChartPath), checks
+// Exists and reads LastWriteTime -- two GetFileAttributesEx calls per song,
+// one after another. Nothing writes song files during this step, so we fetch
+// all those attributes in parallel right before it starts and answer
+// FileSystem.FillAttributeInfo (RVA 0x1b03590) from them while it runs.
+// Paths we didn't stat successfully go to the game's own code.
+static constexpr uintptr_t RVA_WriteCache = 0xc97b0;           // void (Scanner*, MI*)
+static const uint8_t kWriteCachePrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x08};
+static constexpr uintptr_t RVA_FillAttributeInfo = 0x1b03590;  // int (string, WIN32_FILE_ATTRIBUTE_DATA*, bool, MI*)
+static const uint8_t kFillAttrPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x20};
+static constexpr uintptr_t RVA_SongListOwnerTypeInfo = 0x3cb5ab8;  // class whose static field 0 is List<SongEntry>
+static constexpr uintptr_t RVA_GetIniPath = 0x3279a0;
+static constexpr uintptr_t RVA_GetChartPath = 0x327550;
+using WriteCacheFn = void (*)(Il2CppObject*, void*);
+using FillAttrFn = int32_t (*)(Il2CppString*, WIN32_FILE_ATTRIBUTE_DATA*, bool, void*);
+using PathGetterFn = Il2CppString* (*)(Il2CppObject*, void*);
+static WriteCacheFn orig_WriteCache;
+static FillAttrFn orig_FillAttr;
+static PathGetterFn game_GetIniPath, game_GetChartPath;
+static thread_local std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA>* t_attrs;  // only set on the writing thread
+static thread_local bool t_inWriteCache = false;
+static std::atomic<uint64_t> g_attrHits{0}, g_attrMiss{0};
+
+static std::u16string attr_key(const char16_t* s, size_t n) {
+    while (n > 3 && (s[n - 1] == u'\\' || s[n - 1] == u'/')) n--;  // FillAttributeInfo trims a trailing separator
+    return pf_key(s, n);
+}
+
+static int collect_paths(Il2CppArray* items, int32_t size, std::vector<std::u16string>& out) {
+    __try {
+        auto** e = (Il2CppObject**)((uint8_t*)items + kArrayData);
+        for (int32_t i = 0; i < size; i++) {
+            if (!e[i]) continue;
+            Il2CppString* a = game_GetIniPath(e[i], nullptr);
+            Il2CppString* b = game_GetChartPath(e[i], nullptr);
+            if (a) out.emplace_back(a->chars, (size_t)a->length);
+            if (b) out.emplace_back(b->chars, (size_t)b->length);
+        }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static void hk_WriteCache(Il2CppObject* self, void* mi) {
+    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> attrs;
+    void* cls = *(void**)(g_base + RVA_SongListOwnerTypeInfo);
+    void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
+    Il2CppObject* list = statics ? *(Il2CppObject**)statics : nullptr;
+    Il2CppArray* items = list ? at<Il2CppArray*>(list, 0x10) : nullptr;
+    int32_t size = list ? at<int32_t>(list, 0x18) : 0;
+    std::vector<std::u16string> paths;
+    if (items && size > 0 && (uintptr_t)size <= items->max_length && collect_paths(items, size, paths)) {
+        ULONGLONG t0 = GetTickCount64();
+        std::vector<WIN32_FILE_ATTRIBUTE_DATA> data(paths.size());
+        std::vector<uint8_t> ok(paths.size());
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            for (size_t i; (i = next.fetch_add(64)) < paths.size();)
+                for (size_t j = i; j < i + 64 && j < paths.size(); j++)
+                    ok[j] = GetFileAttributesExW((LPCWSTR)paths[j].c_str(), GetFileExInfoStandard, &data[j]) != 0;
+        };
+        unsigned n = std::max(2u, std::min(16u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> ths;
+        for (unsigned i = 0; i < n; i++) ths.emplace_back(work);
+        for (auto& t : ths) t.join();
+        attrs.reserve(paths.size());
+        for (size_t i = 0; i < paths.size(); i++)
+            if (ok[i]) attrs.emplace(attr_key(paths[i].data(), paths[i].size()), data[i]);
+        logf("song cache write: pre-stat %zu paths (%zu ok) in %.2f s", paths.size(), attrs.size(), (GetTickCount64() - t0) / 1000.0);
+    }
+    uint64_t h0 = g_attrHits, m0 = g_attrMiss;
+    struct Guard { ~Guard() { t_inWriteCache = false; t_attrs = nullptr; } } guard;
+    t_attrs = attrs.empty() ? nullptr : &attrs;
+    t_inWriteCache = true;
+    orig_WriteCache(self, mi);
+    logf("song cache write: attributes served %llu, asked the OS %llu",
+         (unsigned long long)(g_attrHits - h0), (unsigned long long)(g_attrMiss - m0));
+}
+
+static int32_t hk_FillAttr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data, bool errOnNotFound, void* mi) {
+    if (t_inWriteCache && t_attrs && path && data) {
+        auto it = t_attrs->find(attr_key(path->chars, (size_t)path->length));
+        if (it != t_attrs->end()) { *data = it->second; g_attrHits++; return 0; }
+        g_attrMiss++;
+    }
+    return orig_FillAttr(path, data, errOnNotFound, mi);
+}
+
+// ---------------------------------------------------------------- native MD5
+// Same digest as the managed MD5 (it's MD5), computed by Windows instead.
+// The first call runs both and compares; any mismatch or unusual argument
+// falls back to the game's own code.
+using ComputeHashFn = Il2CppArray* (*)(Il2CppObject*, Il2CppArray*, int32_t, int32_t, void*);
+static ComputeHashFn game_ComputeHash;
+static Il2CppArray* (*p_array_new_specific)(void* arrayClass, uintptr_t n);
+static std::atomic<void*> g_byteArrayClass{nullptr};  // set after a verified first call
+static std::atomic<bool> g_md5Off{false};
+static std::atomic<uint64_t> g_md5Fast{0};
+
+static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int32_t offset, int32_t count, void* mi) {
+    void* cls = g_byteArrayClass.load(std::memory_order_acquire);
+    bool argsOk = data && offset == 0 && count >= 0 && (uintptr_t)count <= data->max_length;
+    if (g_md5Off || !argsOk || (cls && data->obj.klass != cls)) return game_ComputeHash(alg, data, offset, count, mi);
+    uint8_t digest[16];
+    PfFile* pre = t_lastChart.get();
+    if (cls && pre && pre->data.size() == (size_t)count &&
+        memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0) {
+        memcpy(digest, pre->md5, 16);  // same bytes, so same digest
+        if (Prefetch* p = g_pf.load()) p->md5Hits++;
+    } else if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, (PUCHAR)data + kArrayData, (ULONG)count, digest, 16) != 0) {
+        return game_ComputeHash(alg, data, offset, count, mi);
+    }
+    if (!cls) {
+        Il2CppArray* ref = game_ComputeHash(alg, data, offset, count, mi);
+        bool same = ref && ref->max_length == 16 && ref->obj.klass == data->obj.klass &&
+                    memcmp((uint8_t*)ref + kArrayData, digest, 16) == 0;
+        if (same) g_byteArrayClass.store(data->obj.klass, std::memory_order_release);
+        else g_md5Off = true;
+        logf("native MD5 self-check %s", same ? "passed" : "FAILED; using the game's MD5");
+        return ref;
+    }
+    Il2CppArray* out = p_array_new_specific(cls, 16);
+    memcpy((uint8_t*)out + kArrayData, digest, 16);
+    g_md5Fast.fetch_add(1, std::memory_order_relaxed);
+    return out;
+}
+
+// ---------------------------------------------------------------- scan timing (log only)
+static void hk_ScanLoop(Il2CppObject* self, void* mi) {
+    uint64_t f0 = g_fast, s0 = g_slow, p0 = g_poolNonEmpty, m0 = g_md5Fast, g0 = g_getFast, o0 = g_getOrig;
+    ULONGLONG t0 = GetTickCount64();
+    struct Guard { ~Guard() { t_inScanLoop = false; pf_stop(); } } guard;
+    t_inScanLoop = true;
+    orig_ScanLoop(self, mi);
+    logf("full scan loop: %.1f s, pooled objects made fast %llu, via Activator %llu, non-empty pool lookups %llu, native MD5 %llu",
+         (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
+         (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));
+    logf("pool Get: fast path %llu, game's Get %llu", (unsigned long long)(g_getFast - g0), (unsigned long long)(g_getOrig - o0));
+}
+
+// ---------------------------------------------------------------- patching
+static uint8_t* alloc_near(uintptr_t target) {
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity;
+    uintptr_t lo = target > 0x70000000 ? target - 0x70000000 : gran;
+    for (uintptr_t a = (target - 0x10000000) & ~(gran - 1); a > lo; a -= gran) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)a, &mbi, sizeof mbi)) continue;
+        if (mbi.State != MEM_FREE) continue;
+        void* p = VirtualAlloc((void*)a, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (p) return (uint8_t*)p;
+    }
+    return nullptr;
+}
+
+static void write_code(void* at, const void* bytes, size_t n) {
+    DWORD old;
+    VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(at, bytes, n);
+    VirtualProtect(at, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+}
+
+// relay: jmp [rip+0]; dq target
+static uint8_t* make_relay(uint8_t*& nearMem, void* target) {
+    uint8_t* r = nearMem;
+    r[0] = 0xFF; r[1] = 0x25; *(uint32_t*)(r + 2) = 0;
+    *(void**)(r + 6) = target;
+    nearMem += 16;
+    return r;
+}
+
+// Redirect a function's first `len` bytes (whole, position-independent
+// instructions) to `detour`; returns a trampoline that runs the original.
+static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void* detour) {
+    uint8_t* tramp = nearMem; nearMem += 32;
+    memcpy(tramp, target, len);
+    tramp[len] = 0xE9;
+    *(int32_t*)(tramp + len + 1) = (int32_t)((target + len) - (tramp + len + 5));
+    uint8_t* relay = make_relay(nearMem, detour);
+    uint8_t patch[16];
+    patch[0] = 0xE9;
+    *(int32_t*)(patch + 1) = (int32_t)(relay - (target + 5));
+    for (size_t i = 5; i < len; i++) patch[i] = 0x90;
+    write_code(target, patch, len);
+    return tramp;
+}
+
+// ---------------------------------------------------------------- init
+static DWORD WINAPI init_thread(void*) {
+    HMODULE ga = nullptr;
+    for (int i = 0; i < 6000 && !(ga = GetModuleHandleW(L"GameAssembly.dll")); i++) Sleep(5);
+    if (!ga) { logf("GameAssembly.dll never loaded; inactive"); return 0; }
+    g_base = (uintptr_t)ga;
+    auto* nt = (IMAGE_NT_HEADERS64*)(g_base + ((IMAGE_DOS_HEADER*)ga)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kTimeDateStamp || nt->OptionalHeader.SizeOfImage != kSizeOfImage) {
+        logf("GameAssembly.dll is a different build (stamp %08x size %x); inactive",
+             nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
+        return 0;
+    }
+    uint8_t* call = (uint8_t*)(g_base + RVA_PoolCreateCall);
+    if (call[0] != 0xE8 || (uintptr_t)(call + 5 + *(int32_t*)(call + 1)) != g_base + RVA_ActivatorCreate) {
+        logf("pool create call is not what FST expects (another mod patched it?); inactive");
+        return 0;
+    }
+    uint8_t* scan = (uint8_t*)(g_base + RVA_ScanLoop);
+    bool hookScan = memcmp(scan, kScanLoopPrologue, sizeof kScanLoopPrologue) == 0;
+
+    il2cpp.object_new = (decltype(il2cpp.object_new))GetProcAddress(ga, "il2cpp_object_new");
+    il2cpp.class_from_il2cpp_type = (decltype(il2cpp.class_from_il2cpp_type))GetProcAddress(ga, "il2cpp_class_from_il2cpp_type");
+    il2cpp.class_get_method_from_name = (decltype(il2cpp.class_get_method_from_name))GetProcAddress(ga, "il2cpp_class_get_method_from_name");
+    il2cpp.method_get_class = (decltype(il2cpp.method_get_class))GetProcAddress(ga, "il2cpp_method_get_class");
+    il2cpp.class_is_abstract = (decltype(il2cpp.class_is_abstract))GetProcAddress(ga, "il2cpp_class_is_abstract");
+    il2cpp.class_is_valuetype = (decltype(il2cpp.class_is_valuetype))GetProcAddress(ga, "il2cpp_class_is_valuetype");
+    il2cpp.class_get_name = (decltype(il2cpp.class_get_name))GetProcAddress(ga, "il2cpp_class_get_name");
+    if (!il2cpp.object_new || !il2cpp.class_from_il2cpp_type || !il2cpp.class_get_method_from_name ||
+        !il2cpp.method_get_class || !il2cpp.class_is_abstract || !il2cpp.class_is_valuetype) {
+        logf("il2cpp API incomplete; inactive");
+        return 0;
+    }
+    game_ActivatorCreate = (CreateFn)(g_base + RVA_ActivatorCreate);
+
+    uint8_t* nearMem = alloc_near(g_base);
+    if (!nearMem) { logf("could not allocate memory near GameAssembly; inactive"); return 0; }
+
+    if (hookScan) orig_ScanLoop = (ScanLoopFn)hook_prologue(nearMem, scan, sizeof kScanLoopPrologue, (void*)hk_ScanLoop);
+    uint8_t* relay = make_relay(nearMem, (void*)fast_create);
+    int32_t rel = (int32_t)(relay - (call + 5));
+    write_code(call + 1, &rel, 4);
+    logf("patched pool object creation (GameAssembly at %p)%s", ga, hookScan ? "" : "; scan timing log off");
+
+    uint8_t* take = (uint8_t*)(g_base + RVA_PoolTryTake);
+    uint8_t* steal = (uint8_t*)(g_base + RVA_PoolTrySteal);
+    if (memcmp(take, kTryTakePrologue, sizeof kTryTakePrologue) == 0 &&
+        memcmp(steal, kTryStealPrologue, sizeof kTryStealPrologue) == 0) {
+        orig_TryTake = (PoolTakeFn)hook_prologue(nearMem, take, sizeof kTryTakePrologue, (void*)hk_TryTake);
+        orig_TrySteal = (PoolTakeFn)hook_prologue(nearMem, steal, sizeof kTryStealPrologue, (void*)hk_TrySteal);
+        logf("patched empty-pool lookups");
+        uint8_t* get = (uint8_t*)(g_base + RVA_PoolGet);
+        p_gchandle_new = (decltype(p_gchandle_new))GetProcAddress(ga, "il2cpp_gchandle_new");
+        if (p_gchandle_new && memcmp(get, kPoolGetPrologue, sizeof kPoolGetPrologue) == 0) {
+            game_TlGetValue = (TlGetFn)(g_base + RVA_TlGetValue);
+            orig_PoolGet = (PoolGetFn)hook_prologue(nearMem, get, sizeof kPoolGetPrologue, (void*)hk_PoolGet);
+            logf("patched pool Get");
+        } else {
+            logf("pool Get code is not what FST expects; Get fast path off");
+        }
+    } else {
+        logf("pool lookup code is not what FST expects; empty-pool shortcut off");
+    }
+
+    uint8_t* hcall = (uint8_t*)(g_base + RVA_HashComputeCall);
+    p_array_new_specific = (decltype(p_array_new_specific))GetProcAddress(ga, "il2cpp_array_new_specific");
+    if (p_array_new_specific && hcall[0] == 0xE8 &&
+        (uintptr_t)(hcall + 5 + *(int32_t*)(hcall + 1)) == g_base + RVA_ComputeHash) {
+        game_ComputeHash = (ComputeHashFn)(g_base + RVA_ComputeHash);
+        uint8_t* r = make_relay(nearMem, (void*)fast_compute_hash);
+        int32_t hrel = (int32_t)(r - (hcall + 5));
+        write_code(hcall + 1, &hrel, 4);
+        logf("patched chart MD5");
+    } else {
+        logf("chart MD5 call is not what FST expects; native MD5 off");
+    }
+
+    uint8_t* collect = (uint8_t*)(g_base + RVA_Collect);
+    uint8_t* rat = (uint8_t*)(g_base + RVA_ReadAllText);
+    uint8_t* rab = (uint8_t*)(g_base + RVA_ReadAllBytes);
+    p_array_new = (decltype(p_array_new))GetProcAddress(ga, "il2cpp_array_new");
+    p_get_corlib = (decltype(p_get_corlib))GetProcAddress(ga, "il2cpp_get_corlib");
+    p_class_from_name = (decltype(p_class_from_name))GetProcAddress(ga, "il2cpp_class_from_name");
+    if (hookScan && p_array_new && p_get_corlib && p_class_from_name &&
+        memcmp(collect, kCollectPrologue, sizeof kCollectPrologue) == 0 &&
+        memcmp(rat, kReadAllTextPrologue, sizeof kReadAllTextPrologue) == 0 &&
+        memcmp(rab, kReadAllBytesPrologue, sizeof kReadAllBytesPrologue) == 0) {
+        game_DetectEncoding = (DetectFn)(g_base + RVA_DetectEncoding);
+        game_GetString = (GetStringFn)(g_base + RVA_EncodingGetString);
+        orig_Collect = (CollectFn)hook_prologue(nearMem, collect, sizeof kCollectPrologue, (void*)hk_Collect);
+        orig_ReadAllText = (ReadTextFn)hook_prologue(nearMem, rat, sizeof kReadAllTextPrologue, (void*)hk_ReadAllText);
+        orig_ReadAllBytes = (ReadBytesFn)hook_prologue(nearMem, rab, sizeof kReadAllBytesPrologue, (void*)hk_ReadAllBytes);
+        logf("patched file reads for prefetch");
+    } else {
+        logf("file read code is not what FST expects; prefetch off");
+    }
+
+    uint8_t* sw = (uint8_t*)(g_base + RVA_SharedStartsWith);
+    if (memcmp(sw, kSharedStartsWithPrologue, sizeof kSharedStartsWithPrologue) == 0) {
+        g_startsWithCharMI = (void* volatile*)(g_base + RVA_StartsWithCharMI);
+        orig_StartsWith = (StartsWithFn)hook_prologue(nearMem, sw, sizeof kSharedStartsWithPrologue, (void*)hk_StartsWith);
+        logf("patched StartsWith<char>");
+    } else {
+        logf("StartsWith code is not what FST expects; off");
+    }
+
+    uint8_t* wc = (uint8_t*)(g_base + RVA_WriteCache);
+    uint8_t* fa = (uint8_t*)(g_base + RVA_FillAttributeInfo);
+    if (memcmp(wc, kWriteCachePrologue, sizeof kWriteCachePrologue) == 0 &&
+        memcmp(fa, kFillAttrPrologue, sizeof kFillAttrPrologue) == 0) {
+        game_GetIniPath = (PathGetterFn)(g_base + RVA_GetIniPath);
+        game_GetChartPath = (PathGetterFn)(g_base + RVA_GetChartPath);
+        orig_WriteCache = (WriteCacheFn)hook_prologue(nearMem, wc, sizeof kWriteCachePrologue, (void*)hk_WriteCache);
+        orig_FillAttr = (FillAttrFn)hook_prologue(nearMem, fa, sizeof kFillAttrPrologue, (void*)hk_FillAttr);
+        logf("patched song cache write");
+    } else {
+        logf("song cache write code is not what FST expects; off");
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(inst, path, MAX_PATH);
+        if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
+        _wfopen_s(&g_log, path, L"w");
+        logf("FST %s loaded", kVersion);
+        if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
+    }
+    return TRUE;
+}
