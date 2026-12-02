@@ -150,6 +150,13 @@ static const ReadableName kReadableNames[] = {
     {u8"ʾʳʿʽʸʸʷʾʼʴʿ", "Note", true},
     {u8"ʼʳʿʼʼʾʺʿʺʸʸ", "TempoChange", true},
     {u8"ʵʴʻʵʶʾʵʾʳʵʺ", "TimeSignatureChange", true},
+    {u8"ʶʿʺʴʻʽʶʽʺʼʺ", "Section", true},
+    {u8"ʼʿʲˀʼˀʵʹʼʳʾ", "GlobalEvent", true},
+    {u8"ʹʿʸʷʲʻˁʺʿʷʵ", "VocalsEvent", true},
+    {u8"ʲˀʿʹʹʻʵʺʴʻʷ", "TrackEvent", true},
+    {u8"ʳʷʸʽʳʹʶˁʺʳʿ", "Lane", true},
+    {u8"ʷʲʷʴʹʸʲʲʿʹʾ", "VocalPhrase", true},
+    {u8"ʸʵʵʾʿˀʺʽʲʾˁ", "StarPowerPhrase", true},
     {u8"ʷʿʽʽʵʻʶʹʼʼʺ", "ChartReadContext", true},
     {u8"ˁʽˀʻʿʿʳʸʵʴʵ", "ObjectPool<T>", true},
     {u8"ʺˀʹʻˀʾʸʻʾʽʺ", "SongScanner", true},
@@ -262,7 +269,38 @@ static std::atomic<uint64_t> g_getFast{0}, g_getOrig{0};
 
 template <class T> static inline T at(const void* p, size_t off) { return *(T*)((const uint8_t*)p + off); }
 
+// Debug only (FST_COUNT_TYPES=1): count how many objects of each class the
+// game takes from its pools during a full scan, logged when the scan ends.
+// Used to work out what the game's obfuscated chart classes are.
+static const bool g_countTypes = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"FST_COUNT_TYPES", v, 4) != 0; }();
+static std::mutex g_countMu;
+static std::unordered_map<void*, uint64_t> g_typeCounts;
+
+static void log_type_counts(const char* when);
+static DWORD WINAPI count_logger(void*) {
+    for (;;) { Sleep(5000); log_type_counts("last 5 s"); }
+}
+
+static void count_pool_get(void* mi) {
+    void** rgctx = at<void**>(at<void*>(mi, 0x20), 0xc0);
+    void* k = rgctx && rgctx[0xa0 / 8] ? type_arg_class(rgctx[0xa0 / 8]) : nullptr;
+    std::lock_guard<std::mutex> lk(g_countMu);
+    g_typeCounts[k]++;
+}
+
+static void log_type_counts(const char* when) {
+    std::unordered_map<void*, uint64_t> snap;
+    { std::lock_guard<std::mutex> lk(g_countMu); snap.swap(g_typeCounts); }
+    if (snap.empty()) return;
+    logf("pool counts (%s):", when);
+    for (auto& kv : snap) {
+        const char* n = kv.first && il2cpp.class_get_name ? il2cpp.class_get_name(kv.first) : "?";
+        logf("count %8llu  %s", (unsigned long long)kv.second, readable_class_name(n).c_str());
+    }
+}
+
 static Il2CppObject* hk_PoolGet(Il2CppObject* outer, void* mi) {
+    if (g_countTypes && mi) count_pool_get(mi);
     if (!outer || at<volatile uint8_t>(outer, 0x38)) goto slow;
     {
         void** rgctx = at<void**>(at<void*>(mi, 0x20), 0xc0);
@@ -867,6 +905,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
          (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
          (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));
     logf("pool Get: fast path %llu, game's Get %llu", (unsigned long long)(g_getFast - g0), (unsigned long long)(g_getOrig - o0));
+    if (g_countTypes) log_type_counts("this scan");
 }
 
 // ---------------------------------------------------------------- patching
@@ -973,6 +1012,7 @@ static DWORD WINAPI init_thread(void*) {
             game_TlGetValue = (TlGetFn)(g_base + RVA_TlGetValue);
             orig_PoolGet = (PoolGetFn)hook_prologue(nearMem, get, sizeof kPoolGetPrologue, (void*)hk_PoolGet);
             logf("patched pool Get");
+        if (g_countTypes) { logf("debug: counting pool objects per class"); if (HANDLE t = CreateThread(nullptr, 0, count_logger, nullptr, 0, nullptr)) CloseHandle(t); }
         } else {
             logf("pool Get code is not what FST expects; Get fast path off");
         }
