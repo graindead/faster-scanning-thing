@@ -172,6 +172,11 @@ path at the top of `build.bat`.
 To try the hotkey without a keyboard, set `FST_TEST_F9=30` before starting the game and
 FST acts as if F9 was pressed 30 seconds after launch.
 
+Set `FST_COUNT_TYPES=1` and `FST.log` also lists how many objects of each class the game creates
+from its pools (every 5 seconds, and after each scan). That's how the readable class names in the
+log were worked out: make a test chart with, say, exactly 7 drum fills, and see which class shows
+up 7 times.
+
 ### When Clone Hero updates
 
 All the addresses are for GameAssembly.dll in v1.1.0.6161 (timestamp `0x6af745a7`). For a new
