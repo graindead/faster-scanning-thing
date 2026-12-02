@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.0
+
+- **F9 to rescan.** Press F9 on the main menu or in song select to rescan your songs, the same as
+  Settings > Scan Songs. The scanning screen and its progress show as usual.
+
 ## v1.0.0
 
 First release, for Clone Hero v1.1.0.6161.

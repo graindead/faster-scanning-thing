@@ -8,6 +8,9 @@ Faster Scanning Thing (FST for short) is a small mod that makes Clone Hero's son
 full scan went from about **102 seconds to about 41**. The song list Clone Hero builds at the end
 is exactly the same as without the mod, byte for byte.
 
+It also adds a hotkey: press **F9** on the main menu or in song select to rescan your songs,
+without going into Settings.
+
 It's a single file, `winhttp.dll` (about 230 KB, Windows). There's no installer: put it in your
 Clone Hero folder and that's it.
 
@@ -24,6 +27,15 @@ To uninstall, delete `winhttp.dll` (and `FST.log` if you like).
 
 The dll isn't code-signed, so Windows or your antivirus might be wary of it. If you'd rather not
 trust a download, the source is all here and building it takes one command (see below).
+
+## F9 to rescan
+
+Press F9 on the main menu or in song select and Clone Hero rescans your songs, exactly like
+Settings > Scan Songs > Yes. The usual scanning screen comes up with its progress, and the song
+list refreshes when it's done.
+
+It only works while Clone Hero is the focused window, the main menu or song select is on screen,
+and no scan is already running. Otherwise F9 does nothing.
 
 ## Which Clone Hero
 
@@ -76,6 +88,10 @@ type. For text it's just a length check and a byte comparison, so FST does that 
 last changed, about 60,000 checks one after another. FST does all of them at once on a few
 threads just before that step starts, and hands the answers over as the game asks.
 
+**The F9 hotkey.** FST watches for F9 from the game's menu code, once per frame. When you
+press it, it runs the same three steps the Settings menu's Yes button does: start the scan,
+show the scanning screen, and wait for it to finish.
+
 ### Things that didn't work
 
 My first try was to split the scan across all CPU cores. It was slower (139 seconds with 14
@@ -95,7 +111,8 @@ another made the scan three times slower.
 - **Careful patching:** FST checks the game build and the exact bytes at every spot it
   changes before touching anything. Each speedup switches itself off on its own if something
   doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
-- **Nothing else:** it doesn't touch scores, profiles, settings or anything online. The object and
+- **Nothing else:** apart from the F9 rescan, it doesn't touch scores, profiles, settings or
+  anything online. The object and
   text shortcuts are also used when the game loads a chart to play it. They do the same thing the
   game did, just quicker.
 
@@ -150,6 +167,9 @@ path at the top of `build.bat`.
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)
+
+To try the hotkey without a keyboard, set `FST_TEST_F9=30` before starting the game and
+FST acts as if F9 was pressed 30 seconds after launch.
 
 ### When Clone Hero updates
 

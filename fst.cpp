@@ -38,7 +38,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.0.0";
+static const char* kVersion = "1.1.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -607,6 +607,111 @@ static int32_t hk_FillAttr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data, 
     return orig_FillAttr(path, data, errOnNotFound, mi);
 }
 
+// ---------------------------------------------------------------- F9: rescan hotkey
+// Settings > Scan Songs > Yes runs this (GeneralSettingsMenu coroutine, RVA 0x3972c0):
+//   if (!songScan.isScanning)
+//       songScan.scanCoroutine = songScan.StartCoroutine(songScan.ScanRoutine(true));
+//   songScan.container.SetActive(true);
+//   songScan.waitForFinish = true;
+// The scan routine itself shows the progress screen, pauses menu music, runs
+// the scan, reloads scores, refreshes song select and hides the screen again.
+// F9 does the same three steps, from BaseMenu.Update (main thread, every
+// frame while a menu is open), only while the game window has focus, no scan
+// is running and the main menu or song select is on screen. (Not
+// GlobalVariables.Update, which other mods may already hook.)
+static constexpr uintptr_t RVA_BaseMenuUpdate = 0x256cd0;  // void (BaseMenu*, MI*); MainMenu and SongSelect call it
+static const uint8_t kMenuUpdatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30};
+static constexpr uintptr_t RVA_SongScanTypeInfo = 0x3cea9f0;      // Il2CppClass* SongScan
+static constexpr uintptr_t RVA_SongScanRoutine = 0x3954f0;        // IEnumerator (SongScan*, bool full, MI*)
+static constexpr uintptr_t RVA_StartCoroutine = 0x289d450;        // Coroutine (MonoBehaviour*, IEnumerator, MI*)
+static constexpr uintptr_t RVA_GameObjectSetActive = 0x289af90;   // void (GameObject*, bool, MI*)
+static constexpr uintptr_t RVA_FindObjectOfType = 0x289ea10;      // Object (Type, bool includeInactive, MI*)
+static constexpr uintptr_t RVA_ComponentGetGameObject = 0x2898440;   // GameObject (Component*, MI*)
+static constexpr uintptr_t RVA_GameObjectActiveInHierarchy = 0x289b390; // bool (GameObject*, MI*)
+// SongScan fields
+static constexpr size_t kSsIsScanning = 0x20, kSsCoroutine = 0x28, kSsSongSelect = 0x58,
+                        kSsMainMenu = 0x60, kSsContainer = 0x68, kSsWaitForFinish = 0x70;
+static constexpr size_t kUnityCachedPtr = 0x10;  // UnityEngine.Object.m_CachedPtr (0 once destroyed)
+
+using MenuUpdateFn = void (*)(Il2CppObject*, void*);
+using ObjFn = Il2CppObject* (*)(Il2CppObject*, void*);
+using ObjBoolFn = Il2CppObject* (*)(Il2CppObject*, bool, void*);
+using BoolGetFn = bool (*)(Il2CppObject*, void*);
+using SetActiveFn = void (*)(Il2CppObject*, bool, void*);
+using StartCoFn = Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, void*);
+static MenuUpdateFn orig_MenuUpdate;
+static ObjBoolFn game_SongScanRoutine, game_FindObjectOfType;
+static StartCoFn game_StartCoroutine;
+static SetActiveFn game_SetActive;
+static ObjFn game_GetGameObject;
+static BoolGetFn game_ActiveInHierarchy;
+static void* (*p_class_get_type)(void*);
+static Il2CppObject* (*p_type_get_object)(void*);
+static uint32_t (*p_gchandle_new_weakref)(Il2CppObject*, bool);
+static Il2CppObject* (*p_gchandle_get_target)(uint32_t);
+static void (*p_wbarrier)(Il2CppObject*, void**, void*);
+static uint32_t g_songScanHandle;
+static bool g_f9Down;
+
+static bool unity_alive(Il2CppObject* o) { return o && at<void*>(o, kUnityCachedPtr) != nullptr; }
+
+static bool on_screen(Il2CppObject* component) {
+    if (!unity_alive(component)) return false;
+    Il2CppObject* go = game_GetGameObject(component, nullptr);
+    return unity_alive(go) && game_ActiveInHierarchy(go, nullptr);
+}
+
+static Il2CppObject* find_song_scan() {
+    Il2CppObject* ss = g_songScanHandle ? p_gchandle_get_target(g_songScanHandle) : nullptr;
+    if (unity_alive(ss)) return ss;
+    void* cls = *(void**)(g_base + RVA_SongScanTypeInfo);
+    if (!cls) return nullptr;
+    Il2CppObject* type = p_type_get_object(p_class_get_type(cls));
+    if (!type) return nullptr;
+    ss = game_FindObjectOfType(type, true, nullptr);
+    if (!unity_alive(ss)) return nullptr;
+    g_songScanHandle = p_gchandle_new_weakref(ss, false);
+    return ss;
+}
+
+static bool window_is_ours() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static void try_hotkey_scan() {
+    Il2CppObject* ss = find_song_scan();
+    if (!ss) { logf("F9: song scanner not found here"); return; }
+    if (at<uint8_t>(ss, kSsIsScanning)) { logf("F9: already scanning"); return; }
+    if (!on_screen(at<Il2CppObject*>(ss, kSsMainMenu)) && !on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) {
+        logf("F9: only works on the main menu or song select");
+        return;
+    }
+    Il2CppObject* container = at<Il2CppObject*>(ss, kSsContainer);
+    if (!unity_alive(container)) { logf("F9: scan screen missing"); return; }
+    Il2CppObject* routine = game_SongScanRoutine(ss, true, nullptr);
+    Il2CppObject* co = game_StartCoroutine(ss, routine, nullptr);
+    p_wbarrier(ss, (void**)((uint8_t*)ss + kSsCoroutine), co);
+    game_SetActive(container, true, nullptr);
+    *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
+    logf("F9: song scan started");
+}
+
+// For testing without a keyboard: FST_TEST_F9=<seconds> acts as one F9 press that long after start.
+static ULONGLONG g_testF9At = [] {
+    wchar_t v[16];
+    return GetEnvironmentVariableW(L"FST_TEST_F9", v, 16) ? GetTickCount64() + 1000ull * _wtoi(v) : 0ull;
+}();
+
+static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
+    bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    if (g_testF9At && GetTickCount64() >= g_testF9At) { g_testF9At = 0; logf("F9 (test trigger)"); try_hotkey_scan(); }
+    if (down && !g_f9Down && window_is_ours()) try_hotkey_scan();
+    g_f9Down = down;
+    orig_MenuUpdate(self, mi);
+}
+
 // ---------------------------------------------------------------- native MD5
 // Same digest as the managed MD5 (it's MD5), computed by Windows instead.
 // The first call runs both and compares; any mismatch or unusual argument
@@ -823,6 +928,26 @@ static DWORD WINAPI init_thread(void*) {
         logf("patched song cache write");
     } else {
         logf("song cache write code is not what FST expects; off");
+    }
+
+    uint8_t* gvu = (uint8_t*)(g_base + RVA_BaseMenuUpdate);
+    p_class_get_type = (decltype(p_class_get_type))GetProcAddress(ga, "il2cpp_class_get_type");
+    p_type_get_object = (decltype(p_type_get_object))GetProcAddress(ga, "il2cpp_type_get_object");
+    p_gchandle_new_weakref = (decltype(p_gchandle_new_weakref))GetProcAddress(ga, "il2cpp_gchandle_new_weakref");
+    p_gchandle_get_target = (decltype(p_gchandle_get_target))GetProcAddress(ga, "il2cpp_gchandle_get_target");
+    p_wbarrier = (decltype(p_wbarrier))GetProcAddress(ga, "il2cpp_gc_wbarrier_set_field");
+    if (p_class_get_type && p_type_get_object && p_gchandle_new_weakref && p_gchandle_get_target && p_wbarrier &&
+        memcmp(gvu, kMenuUpdatePrologue, sizeof kMenuUpdatePrologue) == 0) {
+        game_SongScanRoutine = (ObjBoolFn)(g_base + RVA_SongScanRoutine);
+        game_FindObjectOfType = (ObjBoolFn)(g_base + RVA_FindObjectOfType);
+        game_StartCoroutine = (StartCoFn)(g_base + RVA_StartCoroutine);
+        game_SetActive = (SetActiveFn)(g_base + RVA_GameObjectSetActive);
+        game_GetGameObject = (ObjFn)(g_base + RVA_ComponentGetGameObject);
+        game_ActiveInHierarchy = (BoolGetFn)(g_base + RVA_GameObjectActiveInHierarchy);
+        orig_MenuUpdate = (MenuUpdateFn)hook_prologue(nearMem, gvu, sizeof kMenuUpdatePrologue, (void*)hk_MenuUpdate);
+        logf("F9 rescan hotkey ready");
+    } else {
+        logf("F9 hotkey code is not what FST expects; off");
     }
     return 0;
 }
