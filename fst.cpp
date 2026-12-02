@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <share.h>
 #include <mutex>
 #include <unordered_map>
 #include "forwards.h"
@@ -651,6 +652,7 @@ static uint32_t (*p_gchandle_new_weakref)(Il2CppObject*, bool);
 static Il2CppObject* (*p_gchandle_get_target)(uint32_t);
 static void (*p_wbarrier)(Il2CppObject*, void**, void*);
 static uint32_t g_songScanHandle;
+static bool g_refreshPending;  // an F9 scan is running; refresh song select when it ends
 static bool g_f9Down;
 
 static bool unity_alive(Il2CppObject* o) { return o && at<void*>(o, kUnityCachedPtr) != nullptr; }
@@ -695,6 +697,7 @@ static void try_hotkey_scan() {
     p_wbarrier(ss, (void**)((uint8_t*)ss + kSsCoroutine), co);
     game_SetActive(container, true, nullptr);
     *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
+    g_refreshPending = true;
     logf("F9: song scan started");
 }
 
@@ -704,12 +707,54 @@ static ULONGLONG g_testF9At = [] {
     return GetEnvironmentVariableW(L"FST_TEST_F9", v, 16) ? GetTickCount64() + 1000ull * _wtoi(v) : 0ull;
 }();
 
+// Every open menu runs BaseMenu.Update, including the pause menu during a song.
+// A press is only acted on from MainMenu's or SongSelect's own Update; if
+// neither picks it up within a quarter of a second, it's dropped.
+static ULONGLONG g_f9PendingAt;
+static void* g_mainMenuClass;
+static void* g_songSelectClass;
+
+static bool is_scan_menu(Il2CppObject* self) {
+    void* k = self ? self->klass : nullptr;
+    if (!k) return false;
+    if (k == g_mainMenuClass || k == g_songSelectClass) return true;
+    const char* n = il2cpp.class_get_name ? il2cpp.class_get_name(k) : nullptr;
+    if (!n) return false;
+    if (!strcmp(n, "MainMenu")) { g_mainMenuClass = k; return true; }
+    if (!strcmp(n, "SongSelect")) { g_songSelectClass = k; return true; }
+    return false;
+}
+
+// After an F9 scan the game's end-of-scan refresh doesn't rebuild what song
+// select shows; leaving and re-entering song select does (its OnEnable). So
+// when an F9 scan finishes while song select is on screen, we close and
+// reopen it once, from the end of SongSelect.Update (which tail-calls
+// BaseMenu.Update, so none of its own code runs after us that frame).
+static void refresh_song_select_if_done(Il2CppObject* self) {
+    Il2CppObject* ss = find_song_scan();
+    if (!ss || at<uint8_t>(ss, kSsIsScanning)) return;  // still scanning
+    Il2CppObject* songSelect = at<Il2CppObject*>(ss, kSsSongSelect);
+    if (!on_screen(songSelect)) { g_refreshPending = false; return; }  // it rebuilds when opened anyway
+    if (self != songSelect) return;                                     // wait for song select's own Update
+    g_refreshPending = false;
+    Il2CppObject* go = game_GetGameObject(songSelect, nullptr);
+    game_SetActive(go, false, nullptr);
+    game_SetActive(go, true, nullptr);
+    logf("F9: song list refreshed");
+}
+
 static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
+    ULONGLONG now = GetTickCount64();
     bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-    if (g_testF9At && GetTickCount64() >= g_testF9At) { g_testF9At = 0; logf("F9 (test trigger)"); try_hotkey_scan(); }
-    if (down && !g_f9Down && window_is_ours()) try_hotkey_scan();
+    if (down && !g_f9Down && window_is_ours()) g_f9PendingAt = now;
+    if (g_testF9At && now >= g_testF9At) { g_testF9At = 0; g_f9PendingAt = now; logf("F9 (test trigger)"); }
     g_f9Down = down;
+    if (g_f9PendingAt) {
+        if (is_scan_menu(self)) { g_f9PendingAt = 0; try_hotkey_scan(); }
+        else if (now - g_f9PendingAt > 250) { g_f9PendingAt = 0; logf("F9: ignored (not on the main menu or song select)"); }
+    }
     orig_MenuUpdate(self, mi);
+    if (g_refreshPending) refresh_song_select_if_done(self);
 }
 
 // ---------------------------------------------------------------- native MD5
@@ -958,8 +1003,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(inst, path, MAX_PATH);
         if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
-        _wfopen_s(&g_log, path, L"w");
-        logf("FST %s loaded", kVersion);
+        g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
+        logf("Faster Scanning Thing (FST) %s loaded", kVersion);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;

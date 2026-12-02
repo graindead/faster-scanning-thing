@@ -4,9 +4,9 @@
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
 
-Faster Scanning Thing (FST for short) is a small mod that makes Clone Hero's song scan faster. On my 31,000-chart library a
-full scan went from about **102 seconds to about 41**. The song list Clone Hero builds at the end
-is exactly the same as without the mod, byte for byte.
+Faster Scanning Thing (FST for short) is a small mod that makes Clone Hero's song scan faster.
+On my 31,000-chart library a full scan went from about **102 seconds to about 41**. The song list
+Clone Hero builds at the end is exactly the same as without the mod, byte for byte.
 
 It also adds a hotkey: press **F9** on the main menu or in song select to rescan your songs,
 without going into Settings.
@@ -16,7 +16,7 @@ Clone Hero folder and that's it.
 
 ## Install
 
-1. Download `winhttp.dll` from the [latest release](https://github.com/graindead/faster-scanning-thing/releases/latest).
+1. Download `winhttp.dll` from the [latest release](../../releases/latest).
 2. Put it in your Clone Hero folder, next to `Clone Hero.exe`.
 3. Start Clone Hero. The next scan is the quick one.
 
@@ -31,8 +31,9 @@ trust a download, the source is all here and building it takes one command (see 
 ## F9 to rescan
 
 Press F9 on the main menu or in song select and Clone Hero rescans your songs, exactly like
-Settings > Scan Songs > Yes. The usual scanning screen comes up with its progress, and the song
-list refreshes when it's done.
+Settings > Scan Songs > Yes. The usual scanning screen comes up with its progress. If you started
+it from song select, the list updates when the scan is done, so new songs show up without going
+back to the main menu.
 
 It only works while Clone Hero is the focused window, the main menu or song select is on screen,
 and no scan is already running. Otherwise F9 does nothing.
