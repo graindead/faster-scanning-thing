@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.1
+
+- **Readable names in the log.** `FST.log` now shows names like `NoteOnEvent` or `SetTempoEvent`
+  instead of the game's scrambled class names. MIDI event names are exact; a few others are
+  worked out and marked "(guessed name)".
+- `FST.log` now opens correctly in PowerShell and Notepad instead of showing garbled characters.
+
 ## v1.1.0
 
 - **New name.** FST is now Faster Scanning Thing (FST). The log file is now `FST.log`.

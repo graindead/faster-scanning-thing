@@ -39,7 +39,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.1.0";
+static const char* kVersion = "1.1.1";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -103,6 +103,66 @@ static void logf(const char* fmt, ...) {
     fputc('\n', g_log); fflush(g_log);
 }
 
+// ---------------------------------------------------------------- readable names for the log
+// Clone Hero's class names are obfuscated. These are readable names for the
+// ones FST logs, for this game build only. DryWetMidi's event classes are
+// exact (their own ToString text matches the library's source); names marked
+// guessed were worked out from fields and usage. Log only: nothing else uses them.
+struct ReadableName { const char* obfuscated; const char* name; bool guessed; };
+static const ReadableName kReadableNames[] = {
+    {u8"ʵʸʸʲˁˁʾʶʿʿʷ", "MidiEvent", false},
+    {u8"ʶʶʺʷˀʵʽʺʾʶʸ", "ChannelEvent", false},
+    {u8"ʶˁʳʶʽʳʸʺʾʾˀ", "NoteEvent", false},
+    {u8"ʿʴʲʽʳʽʾʻʽʵʴ", "MetaEvent", false},
+    {u8"ʻˁʸʴʹʿʺˁˁʸʶ", "BaseTextEvent", false},
+    {u8"ʹʼʺʴʴʾʷʵʸˀʿ", "SysExEvent", false},
+    {u8"ʶʹʿʷʸʿʼʵʷʴʾ", "NoteOnEvent", false},
+    {u8"ʿʺʷʾʺʵˁʺʻʳʺ", "NoteOffEvent", false},
+    {u8"ʲʹʾʲʵʹʽʳʸʸʿ", "ControlChangeEvent", false},
+    {u8"ʲʿʲʴˀʵʺʷʶʾʺ", "NoteAftertouchEvent", false},
+    {u8"ʹʼʵʹʺˁˀʲˀʵʷ", "ProgramChangeEvent", false},
+    {u8"ʽʶˀʷʶʺʸʺˀʲʳ", "PitchBendEvent", false},
+    {u8"ˀʺʸʳʺʺʾʴʽʶʸ", "ChannelAftertouchEvent", false},
+    {u8"ʻʻʹʲʽʽʸˀʽʺˀ", "NormalSysExEvent", false},
+    {u8"ˀʷʲʾʵʻʼʷʶʲʶ", "EscapeSysExEvent", false},
+    {u8"ʲʵʸʻˀʸʹʻˁʿʶ", "TimeSignatureEvent", false},
+    {u8"ʳʺʳʾʲʵˁʻʴʺʵ", "SequenceNumberEvent", false},
+    {u8"ʳʽʲʻʸʶʽʳʺʷʴ", "PortPrefixEvent", false},
+    {u8"ʴʴˀʽˁʹʳʺʽʻʼ", "UnknownMetaEvent", false},
+    {u8"ʷʲʿʷʲʶʴʲʳʳʷ", "SetTempoEvent", false},
+    {u8"ʹʷˁʷʻʴʿʼʷʻʾ", "EndOfTrackEvent", false},
+    {u8"ʹˀʹʳʿˁˁʸʼʲʵ", "KeySignatureEvent", false},
+    {u8"ʺʲʷʾʲʿʾʷʽʿʼ", "SequencerSpecificEvent", false},
+    {u8"ˁʳʷʾʻʼˁʽʺʴʶ", "SmpteOffsetEvent", false},
+    {u8"ˁʹʲʿʽʽʸʾʹʲʹ", "ChannelPrefixEvent", false},
+    {u8"ʳˀʼʴʿʲʹʶʼʵʺ", "DeviceNameEvent", false},
+    {u8"ʴʻʾʾˁʻʹˁˁʿʺ", "InstrumentNameEvent", false},
+    {u8"ʶʾʶˁʿʾʲʼʳʶʵ", "CuePointEvent", false},
+    {u8"ʷʼʲʷʷʳʲʺʳʾʵ", "LyricEvent", false},
+    {u8"ʻʳˁʽʴʲʵʸˀʷʼ", "CopyrightNoticeEvent", false},
+    {u8"ʿʺʺʲʵʾʻˁʿʹʵ", "ProgramNameEvent", false},
+    {u8"ʿʼʼʵʳʺʿʲʷʶʾ", "MarkerEvent", false},
+    {u8"ˀʾʴʽʲʺʹʲʼʶʳ", "SequenceTrackNameEvent", false},
+    {u8"ˁʲʾʸʷʿʶʻʷʵʶ", "TextEvent", false},
+    {u8"ʺʾʺˀʾʶʲʷʷʺʳ", "PhaseShiftSysexEvent", false},
+    {u8"ʺʷʽʿʲʸˀʿʳʳʺ", "ChartObject", true},
+    {u8"ʼʿʷʵʲʶʽʵʿʳʷ", "SustainedChartObject", true},
+    {u8"ʾʳʿʽʸʸʷʾʼʴʿ", "Note", true},
+    {u8"ʼʳʿʼʼʾʺʿʺʸʸ", "TempoChange", true},
+    {u8"ʵʴʻʵʶʾʵʾʳʵʺ", "TimeSignatureChange", true},
+    {u8"ʷʿʽʽʵʻʶʹʼʼʺ", "ChartReadContext", true},
+    {u8"ˁʽˀʻʿʿʳʸʵʴʵ", "ObjectPool<T>", true},
+    {u8"ʺˀʹʻˀʾʸʻʾʽʺ", "SongScanner", true},
+    {u8"ˁʴʻʹʵʶʲʺʸˁʾ", "FileCache", true},
+};
+
+static std::string readable_class_name(const char* n) {
+    if (!n) return "?";
+    for (const auto& r : kReadableNames)
+        if (!strcmp(r.obfuscated, n)) return std::string(r.name) + (r.guessed ? " (guessed name)" : "");
+    return n;
+}
+
 // ---------------------------------------------------------------- fast create
 struct TypeInfo {
     void* klass = nullptr;  // null: always use Activator for this generic instance
@@ -155,7 +215,7 @@ static Il2CppObject* fast_create(void* mi) {
             g_types.emplace(mi, ti);
             ReleaseSRWLockExclusive(&g_typesLock);
             const char* n = il2cpp.class_get_name && o ? il2cpp.class_get_name(o->klass) : "?";
-            logf("pool type %s: %s", n, ti.klass ? "fast" : "left to Activator");
+            logf("pool type %s: %s", readable_class_name(n).c_str(), ti.klass ? "fast" : "left to Activator");
             e.mi = mi; e.info = ti;
             g_slow++;
             return o;
@@ -1004,6 +1064,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         GetModuleFileNameW(inst, path, MAX_PATH);
         if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
         g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
+        if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing (FST) %s loaded", kVersion);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
