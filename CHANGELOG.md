@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0
+
+- **No GPU spikes when alt-tabbed.** Clone Hero can render uncapped while it's in the background
+  (it relies on vsync, which stops working for a covered borderless window), pinning your GPU.
+  FST now caps it at 60 fps while the window isn't active and restores the game's own frame
+  settings when you come back. Set `FST_BACKGROUND_FPS` to change the cap, or `0` to turn it off.
+
 ## v1.1.1
 
 - **Readable names in the log.** `FST.log` now shows names like `NoteOnEvent` or `SetTempoEvent`

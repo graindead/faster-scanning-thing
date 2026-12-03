@@ -9,7 +9,7 @@ On my 31,000-chart library a full scan went from about **102 seconds to about 41
 Clone Hero builds at the end is exactly the same as without the mod, byte for byte.
 
 It also adds a hotkey: press **F9** on the main menu or in song select to rescan your songs,
-without going into Settings.
+without going into Settings, and it stops the game from maxing out your GPU while it's alt-tabbed.
 
 It's a single file, `winhttp.dll` (about 230 KB, Windows). There's no installer: put it in your
 Clone Hero folder and that's it.
@@ -37,6 +37,23 @@ back to the main menu.
 
 It only works while Clone Hero is the focused window, the main menu or song select is on screen,
 and no scan is already running. Otherwise F9 does nothing.
+
+## No more GPU spikes when you alt-tab
+
+Clone Hero has a bug, with or without mods: if you alt-tab out of the game (especially in
+borderless fullscreen), it can start drawing frames as fast as your graphics card allows, and your
+GPU sits at 90%+ while you're doing something else.
+
+It happens because the game turns vsync on and the frame limit off when it pauses, and expects
+vsync to hold it back. A borderless window that's covered by another window doesn't wait for
+vsync, so nothing limits it.
+
+FST caps the game at 60 fps while it isn't the active window (on the menus, in song select and in
+the pause menu, which is where you end up after alt-tabbing out of a song). When you click back
+in, it puts the game's own frame settings back exactly as they were.
+
+To pick a different cap, set `FST_BACKGROUND_FPS` (for example `30`) before starting the game.
+`0` turns this off.
 
 ## Which Clone Hero
 
@@ -112,10 +129,11 @@ another made the scan three times slower.
 - **Careful patching:** FST checks the game build and the exact bytes at every spot it
   changes before touching anything. Each speedup switches itself off on its own if something
   doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
-- **Nothing else:** apart from the F9 rescan, it doesn't touch scores, profiles, settings or
-  anything online. The object and
-  text shortcuts are also used when the game loads a chart to play it. They do the same thing the
-  game did, just quicker.
+- **Nothing else:** apart from the F9 rescan and the background frame cap, it doesn't touch
+  scores, profiles, settings or anything online. The frame cap only changes the frame limit while
+  the game is in the background and never saves anything to your settings. The object and text
+  shortcuts are also used when the game loads a chart to play it. They do the same thing the game
+  did, just quicker.
 
 FST isn't made by or connected to the Clone Hero team. If something seems wrong, delete the
 dll and the game is back to normal.

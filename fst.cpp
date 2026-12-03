@@ -39,7 +39,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.1.1";
+static const char* kVersion = "1.2.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -844,6 +844,70 @@ static void refresh_song_select_if_done(Il2CppObject* self) {
     logf("F9: song list refreshed");
 }
 
+// ---------------------------------------------------------------- background frame cap
+// The game's frame-rate setup (GlobalVariables method at RVA 0x3a1340) sets
+// vSyncCount from the vsync setting OR its argument; with vsync on it sets
+// targetFrameRate = -1 (unlimited) and relies on vsync to cap. Losing focus in
+// a song pauses the game and calls it with true (vsync forced on). Once the
+// game is alt-tabbed (minimised in fullscreen) vsync no longer waits, so it
+// renders as fast as the GPU allows. While the window isn't the active window
+// and a menu is up (the pause menu included), FST turns vsync off and caps
+// targetFrameRate at 60 fps (or the monitor's refresh rate if lower). On return it re-runs the
+// game's own setup with the same argument the game used, restoring its state.
+// FST_BACKGROUND_FPS=<n> picks another cap; 0 turns this off.
+static constexpr uintptr_t RVA_ApplyFrameRate = 0x3a1340;     // void (GlobalVariables*, bool forceVsync, MI*)
+static constexpr uintptr_t RVA_GlobalVariablesTypeInfo = 0x3d081c8;  // static field 0x8 = instance
+static constexpr uintptr_t RVA_SetVSyncCount = 0x288c4d0;     // void (int, MI*)
+static constexpr uintptr_t RVA_GetVSyncCount = 0x288c460;     // int (MI*)
+static constexpr uintptr_t RVA_SetTargetFrameRate = 0x28794f0; // void (int, MI*)
+using ApplyFrameRateFn = void (*)(Il2CppObject*, bool, void*);
+using SetIntFn = void (*)(int32_t, void*);
+using GetIntFn = int32_t (*)(void*);
+static ApplyFrameRateFn game_ApplyFrameRate;
+static SetIntFn game_SetVSyncCount, game_SetTargetFrameRate;
+static GetIntFn game_GetVSyncCount;
+static int g_bgFps = -1;        // -1 = not worked out yet, 0 = off
+static bool g_bgCapped = false;
+static bool g_bgSavedVsync = false;
+
+static int background_fps() {
+    if (g_bgFps >= 0) return g_bgFps;
+    wchar_t v[16];
+    if (GetEnvironmentVariableW(L"FST_BACKGROUND_FPS", v, 16)) {
+        g_bgFps = std::max(0, _wtoi(v));
+    } else {
+        // 60, or the monitor's refresh rate if that's lower: smooth enough for window capture
+        DEVMODEW dm{}; dm.dmSize = sizeof dm;
+        int hz = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) ? (int)dm.dmDisplayFrequency : 60;
+        g_bgFps = (hz >= 30 && hz < 60) ? hz : 60;
+    }
+    logf("background frame cap: %d fps%s", g_bgFps, g_bgFps ? "" : " (off)");
+    return g_bgFps;
+}
+
+static void background_frame_cap() {
+    if (!game_ApplyFrameRate || background_fps() == 0) return;
+    bool active = window_is_ours();
+    if (!active) {
+        int v = game_GetVSyncCount(nullptr);
+        if (!g_bgCapped || v > 0) {
+            if (!g_bgCapped) g_bgSavedVsync = v > 0;
+            else g_bgSavedVsync = true;   // the game turned vsync back on while we were capping
+            game_SetVSyncCount(0, nullptr);
+            if (!g_bgCapped) logf("window inactive: capping at %d fps", g_bgFps);
+            g_bgCapped = true;
+        }
+        game_SetTargetFrameRate(g_bgFps, nullptr);
+    } else if (g_bgCapped) {
+        g_bgCapped = false;
+        void* cls = *(void**)(g_base + RVA_GlobalVariablesTypeInfo);
+        void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
+        Il2CppObject* gv = statics ? at<Il2CppObject*>(statics, 0x8) : nullptr;
+        if (gv) game_ApplyFrameRate(gv, g_bgSavedVsync, nullptr);
+        logf("window active again: game's frame settings restored (vsync forced: %s)", g_bgSavedVsync ? "yes" : "no");
+    }
+}
+
 static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     ULONGLONG now = GetTickCount64();
     bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
@@ -856,6 +920,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     }
     orig_MenuUpdate(self, mi);
     if (g_refreshPending) refresh_song_select_if_done(self);
+    background_frame_cap();
 }
 
 // ---------------------------------------------------------------- native MD5
@@ -1094,6 +1159,16 @@ static DWORD WINAPI init_thread(void*) {
         game_ActiveInHierarchy = (BoolGetFn)(g_base + RVA_GameObjectActiveInHierarchy);
         orig_MenuUpdate = (MenuUpdateFn)hook_prologue(nearMem, gvu, sizeof kMenuUpdatePrologue, (void*)hk_MenuUpdate);
         logf("F9 rescan hotkey ready");
+        static const uint8_t kApplyFrameRatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
+        if (memcmp((void*)(g_base + RVA_ApplyFrameRate), kApplyFrameRatePrologue, sizeof kApplyFrameRatePrologue) == 0) {
+            game_ApplyFrameRate = (ApplyFrameRateFn)(g_base + RVA_ApplyFrameRate);
+            game_SetVSyncCount = (SetIntFn)(g_base + RVA_SetVSyncCount);
+            game_GetVSyncCount = (GetIntFn)(g_base + RVA_GetVSyncCount);
+            game_SetTargetFrameRate = (SetIntFn)(g_base + RVA_SetTargetFrameRate);
+            logf("background frame cap ready");
+        } else {
+            logf("frame-rate code is not what FST expects; background frame cap off");
+        }
     } else {
         logf("F9 hotkey code is not what FST expects; off");
     }
