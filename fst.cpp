@@ -852,13 +852,18 @@ static bool online_resend_checksum() {
 // times per frame. Each call serializes its message straight into the network
 // writer before returning, so the reused message object is safe, and the
 // server gets the same messages in the same order, just sooner.
-// FST_SEND_CHUNKS=<n> sets chunks per frame (1 = the game's pace); 0 = off.
+// By default the whole list is queued in one frame; the network library then
+// sends it as fast as the server confirms it.
+// FST_SEND_CHUNKS=<n> sets chunks per frame instead (1 = the game's pace); 0 = off.
 static constexpr uintptr_t RVA_SyncPump = 0x135630;       // void (SongSync*, MI*)
 static constexpr uintptr_t RVA_SendHashChunk = 0x135960;  // void (SongSync*, MI*): sends the next <=50 hashes
-static int g_sendChunks = 10;
+static constexpr int kSendAll = 1000000;
+static int g_sendChunks = kSendAll;
 static ULONGLONG g_sendStartedAt = 0;
 static int g_sendFrames = 0;
-static ULONGLONG g_syncReportAt = 0;
+static ULONGLONG g_watchStartedAt = 0;   // start of the upload being watched for the server's answers
+static ULONGLONG g_watchSentAt = 0;      // when its last chunk was handed to the network
+static int32_t g_watchTotal = 0;
 static Il2CppObject* g_syncReportObj = nullptr;
 
 static void hk_SyncPump(Il2CppObject* sync, void*) {
@@ -872,24 +877,32 @@ static void hk_SyncPump(Il2CppObject* sync, void*) {
         if (!at<uint8_t>(sync, kSyncSending) || at<int32_t>(sync, kSyncHashesSent) == before) break;
     }
     if (!at<uint8_t>(sync, kSyncSending)) {
-        logf("song list sent to the server: %d songs in %.2f s over %d frames (%d chunks per frame)",
-             at<int32_t>(sync, kSyncHashesSent), (GetTickCount64() - g_sendStartedAt) / 1000.0, g_sendFrames, g_sendChunks);
-        g_sendStartedAt = 0;
-        g_syncReportAt = GetTickCount64() + 8000;
+        logf("song list queued for the server: %d songs in %.2f s over %d frame%s",
+             at<int32_t>(sync, kSyncHashesSent), (GetTickCount64() - g_sendStartedAt) / 1000.0, g_sendFrames, g_sendFrames == 1 ? "" : "s");
+        g_watchStartedAt = g_sendStartedAt;
+        g_watchSentAt = GetTickCount64();
+        g_watchTotal = at<int32_t>(sync, kSyncHashesSent);
         g_syncReportObj = sync;
+        g_sendStartedAt = 0;
     }
 }
 
-// A few seconds after an upload, log what the server answered (for comparing paces).
+// After an upload, watch (once per frame) until the server has answered for
+// every song, and log how long the whole exchange took from the first chunk.
 static void sync_report_if_due() {
-    if (!g_syncReportAt || GetTickCount64() < g_syncReportAt) return;
-    g_syncReportAt = 0;
+    if (!g_watchStartedAt) return;
+    ULONGLONG now = GetTickCount64();
     Il2CppObject* sync = online_song_sync();
-    if (!sync || sync != g_syncReportObj) return;
+    if (!sync || sync != g_syncReportObj) { g_watchStartedAt = 0; return; }
+    int32_t got = at<int32_t>(sync, kSyncSongsReceived);
+    bool done = got >= g_watchTotal;
+    if (!done && now - g_watchSentAt < 60000) return;
     void* cls = *(void**)(g_base + RVA_SongSyncTypeInfo);
     void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
-    logf("server answered for %d songs; %d of them available in this lobby",
-         at<int32_t>(sync, kSyncSongsReceived), statics ? at<int32_t>(statics, 0x10) : -1);
+    logf("server answered for %d of %d songs %.2f s after the first chunk (%.2f s after the last was sent)%s; %d available in this lobby",
+         got, g_watchTotal, (now - g_watchStartedAt) / 1000.0, (now - g_watchSentAt) / 1000.0,
+         done ? "" : " -- gave up waiting", statics ? at<int32_t>(statics, 0x10) : -1);
+    g_watchStartedAt = 0;
 }
 
 static void try_hotkey_scan() {
@@ -1384,7 +1397,7 @@ static DWORD WINAPI init_thread(void*) {
             logf("frame-rate code is not what FST expects; background frame cap off");
         }
         wchar_t sc[8];
-        if (GetEnvironmentVariableW(L"FST_SEND_CHUNKS", sc, 8)) g_sendChunks = std::max(0, std::min(_wtoi(sc), 200));
+        if (GetEnvironmentVariableW(L"FST_SEND_CHUNKS", sc, 8)) g_sendChunks = std::max(0, std::min(_wtoi(sc), kSendAll));
         uint8_t* pump = (uint8_t*)(g_base + RVA_SyncPump);
         static const uint8_t kPump[9] = {0x80, 0x79, 0x18, 0x00, 0x74, 0x07, 0x33, 0xd2, 0xe9};
         if (g_sendChunks == 0) {
@@ -1395,7 +1408,8 @@ static DWORD WINAPI init_thread(void*) {
             uint8_t patch[5] = {0xE9};
             *(int32_t*)(patch + 1) = (int32_t)(r - (pump + 5));
             write_code(pump, patch, 5);
-            logf("faster song-list upload ready (%d chunks per frame)", g_sendChunks);
+            if (g_sendChunks >= kSendAll) logf("faster song-list upload ready (whole list at once)");
+            else logf("faster song-list upload ready (%d chunks per frame)", g_sendChunks);
         } else {
             logf("song-list upload code is not what FST expects; faster upload off");
         }

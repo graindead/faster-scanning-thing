@@ -72,18 +72,19 @@ try again once it's done.
 
 When you join a server, the game sends it your whole song list in batches of 50, one batch per
 frame. While that's happening the lobby runs at about 30 frames a second, so a large library
-takes a while to send. FST sends 10 batches per frame instead. The messages and their order are
-the same.
+takes a while to send. FST queues all the batches in one frame instead, and the game's network
+code sends them as fast as the server confirms them. The messages and their order are the same.
 
-Sending about 30,000 songs, measured on a private server and an official one:
+Time from the first batch until the server had answered for all of about 30,000 songs:
 
-| | Time to send | Frames |
+| | Private server | Official server |
 |---|---|---|
-| Without FST | 20.4 s | 608 |
-| With FST | 2.0 s | 61 |
+| Without FST (one batch per frame) | about 20.5 s | not measured |
+| 10 batches per frame (FST v1.4.0) | 2.2 s | 2.3 s |
+| Whole list at once | 0.5 s | 1.4 s |
 
-In both cases the server answered for every song. This also applies to the upload after an F9
-rescan in a lobby.
+In every run the server answered for every song. How long it takes depends mostly on your
+connection and the server. This also applies to the upload after an F9 rescan in a lobby.
 
 ## Frame cap in the background
 
@@ -104,7 +105,7 @@ starting the game:
 | Variable | Default | What it does |
 |---|---|---|
 | `FST_ONLINE_F9` | on | `0` turns off F9 in online lobbies |
-| `FST_SEND_CHUNKS` | `10` | song-list batches sent per frame online; `1` is the game's own pace, `0` turns it off |
+| `FST_SEND_CHUNKS` | all | song-list batches sent per frame online, instead of all at once; `1` is the game's own pace, `0` turns it off |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 
 ## Game version
@@ -157,7 +158,7 @@ that sends the fingerprint. The server then asks for the full list as it would o
 
 **Sending the song list.** While the list is being sent, the lobby's update code calls a small
 function each frame that sends the next 50 songs. FST replaces that function with one that calls
-the game's own sender up to 10 times per frame. Each message is fully written before the next one
+the game's own sender until the whole list is queued. Each message is fully written before the next one
 is built, so they can't get mixed up.
 
 ### Things that didn't work

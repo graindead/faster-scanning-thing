@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Song list sent all at once.** When you join a server, FST now queues your whole song list in
+  one frame instead of 10 batches per frame, and the game's network code sends it as fast as the
+  server confirms it. For about 30,000 songs, the server had answered for every song after 0.5 s
+  on a private server (was 2.2 s) and 1.4 s on an official one (was 2.3 s).
+  `FST_SEND_CHUNKS=10` brings back the v1.4.0 behaviour.
+- `FST.log` now records how long the server took to answer for the whole song list.
+
 ## v1.4.0
 
 - **Sending your song list online.** When you join a server, FST sends your song list in 10
