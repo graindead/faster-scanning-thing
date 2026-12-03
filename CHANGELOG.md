@@ -34,7 +34,6 @@
 
 ## v1.1.0
 
-- **New name.** FST is now Faster Scanning Thing (FST), and the log file is now `FST.log`.
 - **F9 to rescan.** F9 on the main menu or in song select does the same as Settings > Scan Songs >
   Yes, with the usual scanning screen.
 - **Song select refreshes after F9.** If you press F9 in song select, the list refreshes when the
