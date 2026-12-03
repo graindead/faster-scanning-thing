@@ -4,98 +4,97 @@
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
 
-Faster Scanning Thing (FST for short) is a small mod for Clone Hero that makes the slow parts of
-dealing with a big song library less slow. It's one file, `winhttp.dll` (about 260 KB, Windows).
-There's no installer: put it in your Clone Hero folder and that's it.
+FST is an optimization mod for Clone Hero v1.1.0.6161 (64-bit Windows). It speeds up parts of
+the game that do more work than they need to, mostly around song libraries, without changing
+their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero folder.
 
-## Features
+What it changes:
 
-- **Faster song scans.** About 2.5× faster, with exactly the same song list at the end.
-- **F9 to rescan.** On the main menu, in song select or in an online lobby, no trip to Settings.
-- **Faster online joins.** Your song list goes up to the server about 10× faster.
-- **No GPU spikes when alt-tabbed.** The game stops drawing as fast as it can in the background.
+- Song scans take less time. The song cache the game writes at the end is the same as without FST.
+- F9 starts a rescan from the main menu, song select or an online lobby.
+- When you join a server, your song list is sent to it in fewer frames.
+- While the game is in the background, it's capped at 60 fps.
+
+Everything else in the game is left alone.
 
 ## Install
 
 1. Download `winhttp.dll` from the [latest release](../../releases/latest).
 2. Put it in your Clone Hero folder, next to `Clone Hero.exe`.
-3. Start Clone Hero. The next scan is the quick one.
+3. Start Clone Hero.
 
-To check it's running, look for `FST.log` next to the dll. It lists what got switched on
-and, after a full scan, how long it took.
+FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
+took. To uninstall, delete `winhttp.dll` (and `FST.log`).
 
-To uninstall, delete `winhttp.dll` (and `FST.log` if you like).
+The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
+v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
+what a lot of malware does. If you'd rather not trust a download, the source is all here and
+building it takes one command (see [For developers](#for-developers)).
 
-The dll isn't code-signed, so Windows or your antivirus might be wary of it. If you'd rather not
-trust a download, the source is all here and building it takes one command (see below).
+## Song scans
 
-## Faster song scans
+Clone Hero scans one song folder at a time. Running the scan under a profiler showed most of the
+time going into overhead rather than the actual work: looking up types through reflection,
+locking lists that are almost always empty, waiting on the disk, and a slow MD5. FST makes those
+steps cheaper. It doesn't change what the scan does or the order it does it in.
 
-Clone Hero scans your songs one folder at a time, and spends a lot of that time on busywork:
-looking things up through reflection, locking empty lists, waiting on the disk, and a slow MD5.
-FST makes those steps cheaper without changing what the scan does or the order it does it in.
-The `songcache.bin` it ends up with is identical, byte for byte, to the one the unmodded game
-writes.
-
-Full scans of a 31,000-chart library, one after the other on the same PC:
+On a library of about 31,000 charts on an SSD, full scans one after the other on the same PC:
 
 | | Scan time |
 |---|---|
-| Clone Hero on its own | 102 s |
+| Without FST | 102 s |
 | With FST | 40–44 s |
 
-Your numbers depend on your library and PC. A library on a slow hard drive gains less from the
-reading-ahead part, but everything else still applies. The details are under
-[How it works](#how-it-works).
+The resulting `songcache.bin` files were compared byte for byte and matched. How much difference
+it makes for you depends on your library, your CPU and your drive. The reading-ahead part helps
+less on a slow hard drive. The details are under [How it works](#how-it-works).
 
 ## F9 to rescan
 
-Press F9 on the main menu or in song select and Clone Hero rescans your songs, exactly like
-Settings > Scan Songs > Yes, with the usual scanning screen. If you started it from song select,
-the list updates when the scan is done, so new songs show up without going back to the menu.
+F9 does the same thing as Settings > Scan Songs > Yes, with the usual scanning screen. If you
+press it in song select, the list refreshes when the scan finishes.
 
-In an online lobby, F9 rescans and then sends your updated song list to the server, which works
-out the shared song list again. It's the same exchange that happens when you join, so you can add
-songs mid-session without leaving and rejoining. If nothing changed, nothing is sent.
+In an online lobby, F9 rescans and then sends your updated song list to the server the same way
+the game does when you join, so the shared song list updates without rejoining. If the rescan
+didn't change anything, nothing is sent.
 
-F9 only does something when Clone Hero is the focused window and no scan is running, and only
-on these screens:
+F9 is only used when Clone Hero is the focused window and no scan is already running:
 
-| | Works on |
+| | Where F9 works |
 |---|---|
 | Offline | main menu, song select |
-| Online | the lobby screen (not online song select, not in a song, not the pause menu) |
+| Online | the lobby screen only (not online song select, not in a song, not the pause menu) |
 
-If your song list is still being sent to the server (right after joining, say), F9 waits: try
-again once it's done.
+If your song list is still being sent to the server (right after joining, say), F9 does nothing;
+try again once it's done.
 
-## Faster online joins
+## Sending your song list online
 
-When you join a server, Clone Hero sends it your whole song list, 50 songs per frame. While that's
-happening the lobby only runs about 30 frames a second, so a big library takes a while, and the
-shared song list isn't worked out until it's done. FST sends 10 batches per frame instead. The
-server gets the same messages in the same order, just sooner.
+When you join a server, the game sends it your whole song list in batches of 50, one batch per
+frame. While that's happening the lobby runs at about 30 frames a second, so a large library
+takes a while to send. FST sends 10 batches per frame instead. The messages and their order are
+the same.
 
-Sending a 30,000-song list, on a private server and an official one:
+Sending about 30,000 songs, measured on a private server and an official one:
 
-| | Upload time | Frames |
+| | Time to send | Frames |
 |---|---|---|
-| Clone Hero on its own | 20.4 s | 608 |
+| Without FST | 20.4 s | 608 |
 | With FST | 2.0 s | 61 |
 
-The server answered for every song either way. This also speeds up the upload after an F9
+In both cases the server answered for every song. This also applies to the upload after an F9
 rescan in a lobby.
 
-## No GPU spikes when alt-tabbed
+## Frame cap in the background
 
-Clone Hero has a bug, with or without mods: alt-tab out of the game (especially in borderless
-fullscreen) and it can start drawing frames as fast as your graphics card allows, so your GPU sits
-at 90%+ while you're doing something else. The game turns vsync on when it pauses and expects that
-to hold it back, but a covered borderless window doesn't wait for vsync, so nothing does.
+Clone Hero can run uncapped when you alt-tab out of it, especially in borderless fullscreen, and
+keep your GPU busy while you're doing something else. This happens without mods too. The game
+switches vsync on when it pauses and relies on that to limit it, but a covered borderless window
+doesn't wait for vsync.
 
-FST caps the game at 60 fps while it isn't the active window (on the menus, in song select and in
-the pause menu, which is where you end up after alt-tabbing out of a song). When you click back
-in, the game's own frame settings go back exactly as they were. Nothing is saved to your settings.
+FST caps the game at 60 fps while it isn't the active window (menus, song select and the pause
+menu, which is where you end up after alt-tabbing out of a song). When you switch back, it
+restores the game's own frame settings. Nothing is saved to your settings.
 
 ## Settings
 
@@ -106,114 +105,96 @@ starting the game:
 |---|---|---|
 | `FST_ONLINE_F9` | on | `0` turns off F9 in online lobbies |
 | `FST_SEND_CHUNKS` | `10` | song-list batches sent per frame online; `1` is the game's own pace, `0` turns it off |
-| `FST_BACKGROUND_FPS` | `60` | frame cap while alt-tabbed; `0` turns it off |
+| `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 
-## Which Clone Hero
+## Game version
 
-FST is made for **Clone Hero v1.1.0.6161** on 64-bit Windows, which is the current version.
-
-It patches the game in a handful of exact places, so it checks first that it's looking at the
-build it was written for. When Clone Hero updates, FST notices, writes a line in its log
-and stays off. The game runs completely normally, and FST will need an update to match.
+FST only works with Clone Hero v1.1.0.6161. It patches the game in specific places, so it checks
+the game build first. On any other version it writes a line in its log and does nothing, and the
+game runs normally. A new Clone Hero version needs a matching FST update.
 
 ## How it works
 
-When Clone Hero scans, it goes through your song folders one at a time on a single thread. For
-each one it reads `song.ini`, reads the chart, works out the note counts and difficulties,
-fingerprints the chart with MD5, and at the end saves everything to `songcache.bin`.
+For each song folder, the scan reads `song.ini`, reads the chart, works out note counts and
+difficulties, and fingerprints the chart with MD5. At the end it saves everything to
+`songcache.bin`. FST changes these steps:
 
-I ran the scan under a profiler to see where the time actually goes, and found a few spots where
-the game does far more work than it needs to. FST doesn't change what the scan does or the
-order it does it in. It makes those steps cheaper.
+**Creating objects.** While reading a chart, the game creates a very large number of small
+short-lived objects (about 250 million for a 31,000-chart library). They come from an object pool, and when
+the pool is empty the game makes a new one with `Activator.CreateInstance`, which looks the type
+up through reflection each time. That was about 38% of the scan. FST creates the object
+directly, running the same constructor. The first object of each type still goes through the
+game's code, so FST can check the result is the same.
 
-**Making objects without reflection.** While reading a chart, the game creates hundreds of millions
-of small short-lived objects (about 250 million on my library). It hands them out from an object
-pool, and when the pool is empty it makes a new one with `Activator.CreateInstance`, which looks
-the type up through reflection every time. That alone was about 38% of the scan. FST makes
-the object directly instead, running the same constructor. The first object of each type still
-goes the slow way, so FST can check it gets exactly what the game would have.
+**Empty pools.** Before creating an object, the pool locks this thread's spare list to look for
+one to reuse, then another thread's list. During a scan those lists are nearly always empty, and
+only the owning thread adds to its list, so FST checks the count first and skips the lock when
+it's empty. When there is something to reuse, the game's own code handles it.
 
-**Skipping locks on empty pools.** Before making a new object, the pool locks this thread's spare
-list to look for one to reuse, then locks another thread's list. During a scan those lists are
-nearly always empty. Only the owning thread ever adds to its list, so FST checks the count
-first and skips the lock when there's nothing there. When there is something to reuse, the
-game's own code handles it.
+**Reading files ahead.** A background thread reads `song.ini` and chart files a little ahead of
+the scan, in the same order, and the game gets the same bytes from memory instead of waiting on
+the disk. Each file is handed over once. Anything that wasn't read ahead is read by the game as
+usual, and `song.ini` is still decoded by the game's own code.
 
-**Reading files ahead.** Opening and reading `song.ini` and the chart for every song kept the scan
-waiting on the disk. A background thread now reads those files a little ahead of the scan, in the
-same order, and the game gets the same bytes from memory. Each file is handed over once, and
-anything that wasn't read ahead is read by the game as usual. `song.ini` is still decoded by the
-game's own code.
+**MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
+background thread. FST only uses a precomputed result after checking the bytes are identical. The
+first one is also checked against the game's own MD5; if they ever differed, FST would switch back
+to the game's.
 
-**Faster MD5.** Each chart's fingerprint is now worked out by Windows' built-in MD5, which is much
-quicker than the game's. Usually it's already done by the time the game asks, because the
-background thread hashes the files it reads. FST only uses that result after checking the
-bytes the game wants hashed are identical. The very first one is checked against the game's own
-MD5 too, and if they ever differed, FST would go back to the game's.
+**Text matching in .chart files.** The `.chart` reader checks the start of every line with
+`StartsWith`, which in this build runs through generic code meant for any data type. For text
+that's a length check and a byte comparison, so FST does that directly.
 
-**Faster text matching in .chart files.** The `.chart` reader checks the start of every line with
-`StartsWith`. In this build of the game that runs through slow code written to handle any data
-type. For text it's just a length check and a byte comparison, so FST does that directly.
+**Saving the cache.** After the scan, the game checks the last-modified time of each song's
+`song.ini` and chart, about 60,000 checks one after another. FST runs those checks on a few
+threads just before that step and hands the results over as the game asks for them.
 
-**Saving the cache.** After the scan, the game checks when each song's `song.ini` and chart were
-last changed, about 60,000 checks one after another. FST does all of them at once on a few
-threads just before that step starts, and hands the answers over as the game asks.
+**F9.** FST checks for F9 from the game's menu code once per frame. When it's pressed, it runs
+the same three steps as the Settings menu's Yes button: start the scan, show the scanning screen,
+and wait for it to finish. In an online lobby, if the scan changed your song list's fingerprint,
+FST resets the game's song-sync state to how it is on a fresh join and calls the game's own code
+that sends the fingerprint. The server then asks for the full list as it would on a join.
 
-**The F9 hotkey.** FST watches for F9 from the game's menu code, once per frame. When you
-press it, it runs the same three steps the Settings menu's Yes button does: start the scan,
-show the scanning screen, and wait for it to finish. In an online lobby, the scan also updates
-the fingerprint of your song list. When it changed, FST resets the game's song-sync state to how
-it is on a fresh join and calls the game's own code that sends that fingerprint. The server asks
-for the full list, the game sends it, and the server updates the lobby.
-
-**Sending the song list.** While the list is going up, the lobby's update code calls a small
-function each frame that sends the next 50 songs. FST swaps that function for one that calls the
-game's own sender up to 10 times per frame. Each message is written out in full before the next
-one is built, so they can't mix. In testing the server answered for every song either way.
+**Sending the song list.** While the list is being sent, the lobby's update code calls a small
+function each frame that sends the next 50 songs. FST replaces that function with one that calls
+the game's own sender up to 10 times per frame. Each message is fully written before the next one
+is built, so they can't get mixed up.
 
 ### Things that didn't work
 
-My first try was to split the scan across all CPU cores. It was slower (139 seconds with 14
-threads), because every one of those 250 million objects goes through one lock in the game's
-memory allocator. More threads just queued up behind it. It's why FST speeds up the work the
-scan does instead of spreading it out.
-
-Tuning how often the game cleans up memory didn't help either. One setting made no difference and
-another made the scan three times slower.
+Splitting the scan across all CPU cores made it slower (139 seconds with 14 threads), because
+every one of those objects goes through a single lock in the game's memory allocator. Changing how
+often the game cleans up memory didn't help either: one setting made no difference and another
+made the scan three times slower.
 
 ## Is it safe?
 
 - **Your songs:** FST never writes to your Songs folder. Clone Hero itself still adds
-  `song_length` to a `song.ini` that doesn't have one, the same as it always does.
-- **Same results:** every test scan's `songcache.bin` was compared byte for byte with one from the
-  unmodded game, and they matched. The Songs folder was compared before and after too.
-- **Careful patching:** FST checks the game build and the exact bytes at every spot it
-  changes before touching anything. Each speedup switches itself off on its own if something
-  doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
-- **Nothing else:** apart from the F9 rescan and the background frame - **Online:** FST doesn't send anything the game wouldn't. Joining sends the same song-list
-  messages as always, just more per frame, and F9 in a lobby uses the game's own join-time
-  exchange. Scores, profiles and settings aren't touched.
+  `song_length` to a `song.ini` that doesn't have one, as it always does.
+- **Same results:** each test scan's `songcache.bin` was compared byte for byte with one from the
+  unmodded game, and the Songs folder was compared before and after.
+- **Patching:** FST checks the game build and the exact bytes at every place it changes before
+  touching anything. If something doesn't match, that part switches itself off, and each shortcut
+  falls back to the game's own code if anything looks unusual.
+- **Online:** FST doesn't send anything the game wouldn't. Joining sends the same song-list
+  messages, more per frame, and F9 in a lobby uses the game's own join-time exchange. Scores,
+  profiles and settings aren't touched.
 - **Frame cap:** only changes the frame limit while the game is in the background, and never
-  saves anything to your settings.
+  saves it to your settings.
 - **While playing:** the object and text shortcuts are also used when the game loads a chart to
-  play it. They do the same thing the game did, just quicker.
+  play. They do the same thing as the game's code.
 
-ems wrong, delete the
-dll and the game is back to normal.
-
-## Open source
-
-FST is open source under GPL-3.0. All of its code is in this repo: one C++ file with a comment
-on every patch explaining what the game does there and what FST does instead.
+FST isn't made by or connected to the Clone Hero team. If something seems wrong, delete the dll
+and the game is back to normal.
 
 ## Credits and licence
 
-- [Clone Hero](https://clonehero.net) is made by srylain Inc. FST only speeds up what the game
-  already does.
+- [Clone Hero](https://clonehero.net) is made by srylain Inc.
 - [Il2CppDumper](https://github.com/Perfare/Il2CppDumper) by Perfare was used to read the game's
   structure.
 
-FST is licensed GPL-3.0 (see `LICENSE`).
+FST is open source under GPL-3.0 (see `LICENSE`). All of its code is in this repo: one C++ file,
+with a comment on each patch explaining what the game does there and what FST does instead.
 
 ---
 
@@ -232,30 +213,30 @@ path at the top of `build.bat`.
 
 ### Where things are
 
-- `fst.cpp`: everything. Each speedup has its own section with the game addresses it uses,
-  the bytes it expects to find there, and a comment on what the original code does
+- `fst.cpp`: everything. Each patch has its own section with the game addresses it uses, the
+  bytes it expects to find there, and a comment on what the original code does
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)
 
-To try the hotkey without a keyboard, set `FST_TEST_F9=30` before starting the game and
-FST acts as if F9 was pressed 30 seconds after launch.
+### Debug settings
 
-Set `FST_NET_LOG=1` and `FST.log` lists every online message the game sends, by type (Checksum,
-ClientHashes, SceneStatus and so on), with the game code that sent it. That's how the online F9
-was worked out.
-
-Set `FST_COUNT_TYPES=1` and `FST.log` also lists how many objects of each class the game creates
-from its pools (every 5 seconds, and after each scan). That's how the readable class names in the
-log were worked out: make a test chart with, say, exactly 7 drum fills, and see which class shows
-up 7 times.
+- `FST_TEST_F9=30`: acts as if F9 was pressed 30 seconds after launch, for testing without a
+  keyboard.
+- `FST_NET_LOG=1`: `FST.log` lists every online message the game sends, by type (Checksum,
+  ClientHashes, SceneStatus and so on), with the game code that sent it. That's how the online F9
+  was worked out.
+- `FST_COUNT_TYPES=1`: `FST.log` lists how many objects of each class the game creates from its
+  pools (every 5 seconds, and after each scan). That's how the readable class names in the log
+  were worked out: make a test chart with, say, exactly 7 drum fills, and see which class shows up
+  7 times.
 
 ### When Clone Hero updates
 
 All the addresses are for GameAssembly.dll in v1.1.0.6161 (timestamp `0x6af745a7`). For a new
 version, dump the game with Il2CppDumper, find the same methods by name and shape, and update the
-addresses and expected bytes in each section. FST checks them all at startup, so a wrong
-address switches that speedup off instead of crashing the game.
+addresses and expected bytes in each section. FST checks them all at startup, so a wrong address
+switches that part off instead of crashing the game.
 
 Test any change by scanning with and without the mod and comparing the two `songcache.bin` files.
 They should be identical.
