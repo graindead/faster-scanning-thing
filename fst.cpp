@@ -1364,7 +1364,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
         g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
-        logf("Faster Scanning Thing (FST) %s loaded", kVersion);
+        logf("Faster Scanning Thing %s loaded", kVersion);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;
