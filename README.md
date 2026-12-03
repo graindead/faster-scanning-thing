@@ -52,6 +52,17 @@ example), F9 waits: try again once it's done. If a rescan didn't change anything
 
 To turn the online part off, set `FST_ONLINE_F9=0` before starting the game.
 
+### Faster song list upload
+
+When you join a server (or rescan in a lobby), Clone Hero sends the server your song list, 50
+songs at a time, one batch per frame. The lobby only updates about 30 times a second while
+this is happening, so a 30,000-song library took about **20 seconds** to send. FST sends 10
+batches per frame instead, so the same list goes up in about **2 seconds**. The server gets the
+same messages in the same order, just sooner.
+
+To change how many batches go per frame, set `FST_SEND_CHUNKS` (for example `1` for the game's
+own pace). `0` turns this off.
+
 ## No more GPU spikes when you alt-tab
 
 Clone Hero has a bug, with or without mods: if you alt-tab out of the game (especially in
@@ -127,6 +138,12 @@ the fingerprint of your song list. When it changed, FST resets the game's song-s
 it is on a fresh join and calls the game's own code that sends that fingerprint. The server asks
 for the full list, the game sends it, and the server updates the lobby.
 
+**Sending the song list.** While the list is going up, the lobby's update code calls a small
+function each frame that sends the next 50 songs. FST swaps that function for one that calls the
+game's own sender up to 10 times per frame. Each message is written out in full before the next
+one is built, so they can't mix, and the server's answer is the same: in testing it answered for
+all 30,342 songs either way, it just arrived 18 seconds sooner.
+
 ### Things that didn't work
 
 My first try was to split the scan across all CPU cores. It was slower (139 seconds with 14
@@ -148,7 +165,8 @@ another made the scan three times slower.
   doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
 - **Nothing else:** apart from the F9 rescan and the background frame cap, it doesn't touch
   scores, profiles, settings or anything online. In an online lobby, F9 sends your song list the
-  same way the game does when you join; nothing else is sent differently. The frame cap only changes the frame limit while
+  same way the game does when you join, and your song list goes up faster (same messages, fewer
+  frames); nothing else is sent differently. The frame cap only changes the frame limit while
   the game is in the background and never saves anything to your settings. The object and text
   shortcuts are also used when the game loads a chart to play it. They do the same thing the game
   did, just quicker.

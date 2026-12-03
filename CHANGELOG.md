@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Faster song list upload.** Joining a server (or rescanning in a lobby) sends your song list
+  about 10× faster: 30,000 songs went from about 20 seconds to about 2. Same messages, same
+  order, 10 per frame instead of 1. `FST_SEND_CHUNKS` changes the number; `0` turns it off.
+- The log's first line no longer repeats "(FST)".
+
 ## v1.3.0
 
 - **F9 in online lobbies.** Press F9 on the lobby screen to rescan and send your updated song list

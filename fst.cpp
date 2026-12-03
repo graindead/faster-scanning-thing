@@ -844,6 +844,54 @@ static bool online_resend_checksum() {
     return true;
 }
 
+// ---------------------------------------------------------------- faster song-list upload
+// While a ClientHashes transfer is running, the lobby's per-frame update calls
+// a tiny pump (RVA_SyncPump: "if sending, send the next chunk"), so the list
+// goes up at one 50-song message per frame: ~620 frames for 31k songs. FST
+// replaces the pump with one that calls the game's own chunk sender several
+// times per frame. Each call serializes its message straight into the network
+// writer before returning, so the reused message object is safe, and the
+// server gets the same messages in the same order, just sooner.
+// FST_SEND_CHUNKS=<n> sets chunks per frame (1 = the game's pace); 0 = off.
+static constexpr uintptr_t RVA_SyncPump = 0x135630;       // void (SongSync*, MI*)
+static constexpr uintptr_t RVA_SendHashChunk = 0x135960;  // void (SongSync*, MI*): sends the next <=50 hashes
+static int g_sendChunks = 10;
+static ULONGLONG g_sendStartedAt = 0;
+static int g_sendFrames = 0;
+static ULONGLONG g_syncReportAt = 0;
+static Il2CppObject* g_syncReportObj = nullptr;
+
+static void hk_SyncPump(Il2CppObject* sync, void*) {
+    if (!at<uint8_t>(sync, kSyncSending)) return;
+    auto send = (void (*)(Il2CppObject*, void*))(g_base + RVA_SendHashChunk);
+    if (!g_sendStartedAt) { g_sendStartedAt = GetTickCount64(); g_sendFrames = 0; }
+    g_sendFrames++;
+    for (int i = 0; i < g_sendChunks; i++) {
+        int32_t before = at<int32_t>(sync, kSyncHashesSent);
+        send(sync, nullptr);
+        if (!at<uint8_t>(sync, kSyncSending) || at<int32_t>(sync, kSyncHashesSent) == before) break;
+    }
+    if (!at<uint8_t>(sync, kSyncSending)) {
+        logf("song list sent to the server: %d songs in %.2f s over %d frames (%d chunks per frame)",
+             at<int32_t>(sync, kSyncHashesSent), (GetTickCount64() - g_sendStartedAt) / 1000.0, g_sendFrames, g_sendChunks);
+        g_sendStartedAt = 0;
+        g_syncReportAt = GetTickCount64() + 8000;
+        g_syncReportObj = sync;
+    }
+}
+
+// A few seconds after an upload, log what the server answered (for comparing paces).
+static void sync_report_if_due() {
+    if (!g_syncReportAt || GetTickCount64() < g_syncReportAt) return;
+    g_syncReportAt = 0;
+    Il2CppObject* sync = online_song_sync();
+    if (!sync || sync != g_syncReportObj) return;
+    void* cls = *(void**)(g_base + RVA_SongSyncTypeInfo);
+    void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
+    logf("server answered for %d songs; %d of them available in this lobby",
+         at<int32_t>(sync, kSyncSongsReceived), statics ? at<int32_t>(statics, 0x10) : -1);
+}
+
 static void try_hotkey_scan() {
     Il2CppObject* ss = find_song_scan();
     if (!ss) { logf("F9: song scanner not found here"); return; }
@@ -1085,6 +1133,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
         Il2CppObject* ss = find_song_scan();
         if (ss && !at<uint8_t>(ss, kSsIsScanning) && online_resend_checksum()) g_onlineScanPending = false;
     }
+    sync_report_if_due();
     background_frame_cap();
 }
 
@@ -1333,6 +1382,22 @@ static DWORD WINAPI init_thread(void*) {
             logf("background frame cap ready");
         } else {
             logf("frame-rate code is not what FST expects; background frame cap off");
+        }
+        wchar_t sc[8];
+        if (GetEnvironmentVariableW(L"FST_SEND_CHUNKS", sc, 8)) g_sendChunks = std::max(0, std::min(_wtoi(sc), 200));
+        uint8_t* pump = (uint8_t*)(g_base + RVA_SyncPump);
+        static const uint8_t kPump[9] = {0x80, 0x79, 0x18, 0x00, 0x74, 0x07, 0x33, 0xd2, 0xe9};
+        if (g_sendChunks == 0) {
+            logf("faster song-list upload off (FST_SEND_CHUNKS=0)");
+        } else if (memcmp(pump, kPump, sizeof kPump) == 0 &&
+                   (uintptr_t)(pump + 13 + *(int32_t*)(pump + 9)) == g_base + RVA_SendHashChunk) {
+            uint8_t* r = make_relay(nearMem, (void*)hk_SyncPump);
+            uint8_t patch[5] = {0xE9};
+            *(int32_t*)(patch + 1) = (int32_t)(r - (pump + 5));
+            write_code(pump, patch, 5);
+            logf("faster song-list upload ready (%d chunks per frame)", g_sendChunks);
+        } else {
+            logf("song-list upload code is not what FST expects; faster upload off");
         }
         if (g_netLog) {
             // push rbx; push ...: whole instructions, position independent
