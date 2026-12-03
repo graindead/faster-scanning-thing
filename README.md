@@ -4,16 +4,16 @@
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
 
-Faster Scanning Thing (FST for short) is a small mod that makes Clone Hero's song scan faster.
-On my 31,000-chart library a full scan went from about **102 seconds to about 41**. The song list
-Clone Hero builds at the end is exactly the same as without the mod, byte for byte.
+Faster Scanning Thing (FST for short) is a small mod for Clone Hero that makes the slow parts of
+dealing with a big song library less slow. It's one file, `winhttp.dll` (about 260 KB, Windows).
+There's no installer: put it in your Clone Hero folder and that's it.
 
-It also adds a hotkey: press **F9** on the main menu, in song select or in an online lobby to
-rescan your songs,
-without going into Settings, and it stops the game from maxing out your GPU while it's alt-tabbed.
+## Features
 
-It's a single file, `winhttp.dll` (about 230 KB, Windows). There's no installer: put it in your
-Clone Hero folder and that's it.
+- **Faster song scans.** About 2.5× faster, with exactly the same song list at the end.
+- **F9 to rescan.** On the main menu, in song select or in an online lobby, no trip to Settings.
+- **Faster online joins.** Your song list goes up to the server about 10× faster.
+- **No GPU spikes when alt-tabbed.** The game stops drawing as fast as it can in the background.
 
 ## Install
 
@@ -29,56 +29,84 @@ To uninstall, delete `winhttp.dll` (and `FST.log` if you like).
 The dll isn't code-signed, so Windows or your antivirus might be wary of it. If you'd rather not
 trust a download, the source is all here and building it takes one command (see below).
 
+## Faster song scans
+
+Clone Hero scans your songs one folder at a time, and spends a lot of that time on busywork:
+looking things up through reflection, locking empty lists, waiting on the disk, and a slow MD5.
+FST makes those steps cheaper without changing what the scan does or the order it does it in.
+The `songcache.bin` it ends up with is identical, byte for byte, to the one the unmodded game
+writes.
+
+Full scans of a 31,000-chart library, one after the other on the same PC:
+
+| | Scan time |
+|---|---|
+| Clone Hero on its own | 102 s |
+| With FST | 40–44 s |
+
+Your numbers depend on your library and PC. A library on a slow hard drive gains less from the
+reading-ahead part, but everything else still applies. The details are under
+[How it works](#how-it-works).
+
 ## F9 to rescan
 
 Press F9 on the main menu or in song select and Clone Hero rescans your songs, exactly like
-Settings > Scan Songs > Yes. The usual scanning screen comes up with its progress. If you started
-it from song select, the list updates when the scan is done, so new songs show up without going
-back to the main menu.
+Settings > Scan Songs > Yes, with the usual scanning screen. If you started it from song select,
+the list updates when the scan is done, so new songs show up without going back to the menu.
 
-It only works while Clone Hero is the focused window, the main menu or song select is on screen,
-and no scan is already running. Otherwise F9 does nothing.
+In an online lobby, F9 rescans and then sends your updated song list to the server, which works
+out the shared song list again. It's the same exchange that happens when you join, so you can add
+songs mid-session without leaving and rejoining. If nothing changed, nothing is sent.
 
-### In an online lobby
+F9 only does something when Clone Hero is the focused window and no scan is running, and only
+on these screens:
 
-F9 works in an online lobby too, so you can add songs mid-session without leaving the server.
-Press it on the lobby screen and Clone Hero rescans, then sends your updated song list to the
-server, which works out the shared song list again. It's the same exchange that happens when you
-join, just without leaving and rejoining.
+| | Works on |
+|---|---|
+| Offline | main menu, song select |
+| Online | the lobby screen (not online song select, not in a song, not the pause menu) |
 
-Online, F9 only works on the lobby screen: not in online song select, not in a song and not in
-the pause menu. If your song list is still being sent to the server (right after joining, for
-example), F9 waits: try again once it's done. If a rescan didn't change anything, nothing is sent.
+If your song list is still being sent to the server (right after joining, say), F9 waits: try
+again once it's done.
 
-To turn the online part off, set `FST_ONLINE_F9=0` before starting the game.
+## Faster online joins
 
-### Faster song list upload
+When you join a server, Clone Hero sends it your whole song list, 50 songs per frame. While that's
+happening the lobby only runs about 30 frames a second, so a big library takes a while, and the
+shared song list isn't worked out until it's done. FST sends 10 batches per frame instead. The
+server gets the same messages in the same order, just sooner.
 
-When you join a server (or rescan in a lobby), Clone Hero sends the server your song list, 50
-songs at a time, one batch per frame. The lobby only updates about 30 times a second while
-this is happening, so a 30,000-song library took about **20 seconds** to send. FST sends 10
-batches per frame instead, so the same list goes up in about **2 seconds**. The server gets the
-same messages in the same order, just sooner.
+Sending a 30,000-song list, on a private server and an official one:
 
-To change how many batches go per frame, set `FST_SEND_CHUNKS` (for example `1` for the game's
-own pace). `0` turns this off.
+| | Upload time | Frames |
+|---|---|---|
+| Clone Hero on its own | 20.4 s | 608 |
+| With FST | 2.0 s | 61 |
 
-## No more GPU spikes when you alt-tab
+The server answered for every song either way. This also speeds up the upload after an F9
+rescan in a lobby.
 
-Clone Hero has a bug, with or without mods: if you alt-tab out of the game (especially in
-borderless fullscreen), it can start drawing frames as fast as your graphics card allows, and your
-GPU sits at 90%+ while you're doing something else.
+## No GPU spikes when alt-tabbed
 
-It happens because the game turns vsync on and the frame limit off when it pauses, and expects
-vsync to hold it back. A borderless window that's covered by another window doesn't wait for
-vsync, so nothing limits it.
+Clone Hero has a bug, with or without mods: alt-tab out of the game (especially in borderless
+fullscreen) and it can start drawing frames as fast as your graphics card allows, so your GPU sits
+at 90%+ while you're doing something else. The game turns vsync on when it pauses and expects that
+to hold it back, but a covered borderless window doesn't wait for vsync, so nothing does.
 
 FST caps the game at 60 fps while it isn't the active window (on the menus, in song select and in
 the pause menu, which is where you end up after alt-tabbing out of a song). When you click back
-in, it puts the game's own frame settings back exactly as they were.
+in, the game's own frame settings go back exactly as they were. Nothing is saved to your settings.
 
-To pick a different cap, set `FST_BACKGROUND_FPS` (for example `30`) before starting the game.
-`0` turns this off.
+## Settings
+
+Everything is on by default. To change something, set one of these environment variables before
+starting the game:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FST_ONLINE_F9` | on | `0` turns off F9 in online lobbies |
+| `FST_SEND_CHUNKS` | `10` | song-list batches sent per frame online; `1` is the game's own pace, `0` turns it off |
+| `FST_BACKGROUND_FPS` | `60` | frame cap while alt-tabbed; `0` turns it off |
 
 ## Which Clone Hero
 
@@ -141,8 +169,7 @@ for the full list, the game sends it, and the server updates the lobby.
 **Sending the song list.** While the list is going up, the lobby's update code calls a small
 function each frame that sends the next 50 songs. FST swaps that function for one that calls the
 game's own sender up to 10 times per frame. Each message is written out in full before the next
-one is built, so they can't mix, and the server's answer is the same: in testing it answered for
-all 30,342 songs either way, it just arrived 18 seconds sooner.
+one is built, so they can't mix. In testing the server answered for every song either way.
 
 ### Things that didn't work
 
@@ -163,28 +190,16 @@ another made the scan three times slower.
 - **Careful patching:** FST checks the game build and the exact bytes at every spot it
   changes before touching anything. Each speedup switches itself off on its own if something
   doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
-- **Nothing else:** apart from the F9 rescan and the background frame cap, it doesn't touch
-  scores, profiles, settings or anything online. In an online lobby, F9 sends your song list the
-  same way the game does when you join, and your song list goes up faster (same messages, fewer
-  frames); nothing else is sent differently. The frame cap only changes the frame limit while
-  the game is in the background and never saves anything to your settings. The object and text
-  shortcuts are also used when the game loads a chart to play it. They do the same thing the game
-  did, just quicker.
+- **Nothing else:** apart from the F9 rescan and the background frame - **Online:** FST doesn't send anything the game wouldn't. Joining sends the same song-list
+  messages as always, just more per frame, and F9 in a lobby uses the game's own join-time
+  exchange. Scores, profiles and settings aren't touched.
+- **Frame cap:** only changes the frame limit while the game is in the background, and never
+  saves anything to your settings.
+- **While playing:** the object and text shortcuts are also used when the game loads a chart to
+  play it. They do the same thing the game did, just quicker.
 
-FST isn't made by or connected to the Clone Hero team. If something seems wrong, delete the
+ems wrong, delete the
 dll and the game is back to normal.
-
-## Performance
-
-Full scans on the same 31,000-chart library, run one after the other on the same PC:
-
-| | Scan time |
-|---|---|
-| Clone Hero on its own | 102 s |
-| With FST | 40–44 s |
-
-Your numbers depend on your library and PC. A library on a slow hard drive gains less from the
-reading-ahead part, but everything else still applies.
 
 ## Open source
 
