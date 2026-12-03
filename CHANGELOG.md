@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0
+
+- **F9 in online lobbies.** Press F9 on the lobby screen to rescan and send your updated song list
+  to the server, so new songs show up in the shared list without leaving and rejoining. It uses
+  the same exchange the game does when you join. It doesn't work in online song select, in a song
+  or in the pause menu, and waits if your song list is still being sent. `FST_ONLINE_F9=0` turns
+  it off.
+
 ## v1.2.0
 
 - **No GPU spikes when alt-tabbed.** Clone Hero can render uncapped while it's in the background

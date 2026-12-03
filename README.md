@@ -8,7 +8,8 @@ Faster Scanning Thing (FST for short) is a small mod that makes Clone Hero's son
 On my 31,000-chart library a full scan went from about **102 seconds to about 41**. The song list
 Clone Hero builds at the end is exactly the same as without the mod, byte for byte.
 
-It also adds a hotkey: press **F9** on the main menu or in song select to rescan your songs,
+It also adds a hotkey: press **F9** on the main menu, in song select or in an online lobby to
+rescan your songs,
 without going into Settings, and it stops the game from maxing out your GPU while it's alt-tabbed.
 
 It's a single file, `winhttp.dll` (about 230 KB, Windows). There's no installer: put it in your
@@ -37,6 +38,19 @@ back to the main menu.
 
 It only works while Clone Hero is the focused window, the main menu or song select is on screen,
 and no scan is already running. Otherwise F9 does nothing.
+
+### In an online lobby
+
+F9 works in an online lobby too, so you can add songs mid-session without leaving the server.
+Press it on the lobby screen and Clone Hero rescans, then sends your updated song list to the
+server, which works out the shared song list again. It's the same exchange that happens when you
+join, just without leaving and rejoining.
+
+Online, F9 only works on the lobby screen: not in online song select, not in a song and not in
+the pause menu. If your song list is still being sent to the server (right after joining, for
+example), F9 waits: try again once it's done. If a rescan didn't change anything, nothing is sent.
+
+To turn the online part off, set `FST_ONLINE_F9=0` before starting the game.
 
 ## No more GPU spikes when you alt-tab
 
@@ -108,7 +122,10 @@ threads just before that step starts, and hands the answers over as the game ask
 
 **The F9 hotkey.** FST watches for F9 from the game's menu code, once per frame. When you
 press it, it runs the same three steps the Settings menu's Yes button does: start the scan,
-show the scanning screen, and wait for it to finish.
+show the scanning screen, and wait for it to finish. In an online lobby, the scan also updates
+the fingerprint of your song list. When it changed, FST resets the game's song-sync state to how
+it is on a fresh join and calls the game's own code that sends that fingerprint. The server asks
+for the full list, the game sends it, and the server updates the lobby.
 
 ### Things that didn't work
 
@@ -130,7 +147,8 @@ another made the scan three times slower.
   changes before touching anything. Each speedup switches itself off on its own if something
   doesn't match, and every shortcut falls back to the game's code if anything looks unusual.
 - **Nothing else:** apart from the F9 rescan and the background frame cap, it doesn't touch
-  scores, profiles, settings or anything online. The frame cap only changes the frame limit while
+  scores, profiles, settings or anything online. In an online lobby, F9 sends your song list the
+  same way the game does when you join; nothing else is sent differently. The frame cap only changes the frame limit while
   the game is in the background and never saves anything to your settings. The object and text
   shortcuts are also used when the game loads a chart to play it. They do the same thing the game
   did, just quicker.
@@ -189,6 +207,10 @@ path at the top of `build.bat`.
 
 To try the hotkey without a keyboard, set `FST_TEST_F9=30` before starting the game and
 FST acts as if F9 was pressed 30 seconds after launch.
+
+Set `FST_NET_LOG=1` and `FST.log` lists every online message the game sends, by type (Checksum,
+ClientHashes, SceneStatus and so on), with the game code that sent it. That's how the online F9
+was worked out.
 
 Set `FST_COUNT_TYPES=1` and `FST.log` also lists how many objects of each class the game creates
 from its pools (every 5 seconds, and after each scan). That's how the readable class names in the

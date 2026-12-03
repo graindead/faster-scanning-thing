@@ -35,11 +35,12 @@
 #include <cstdio>
 #include <cstring>
 #include <share.h>
+#include <intrin.h>
 #include <mutex>
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.2.0";
+static const char* kVersion = "1.3.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -783,13 +784,85 @@ static bool window_is_ours() {
     return pid == GetCurrentProcessId();
 }
 
+// ---------------------------------------------------------------- F9 in an online lobby
+// While connected to an online lobby, F9 also rescans (from any menu but the
+// pause menu). The scan recomputes the stored song-list checksum; when it
+// finishes and the checksum changed, FST re-sends it with the game's own
+// sender (the one used when joining). The server, seeing a checksum it doesn't
+// know, asks for the full list (ClientHashes) and the game answers on its own,
+// so the lobby's shared song list updates without rejoining.
+// FST_ONLINE_F9=0 turns this off.
+static constexpr uintptr_t RVA_NetManagerTypeInfo = 0x3cdc150;  // CHNetManager; static field 0 = instance
+static constexpr uintptr_t RVA_SongSyncTypeInfo = 0x3cb8540;    // song-sync class; static field 0 = list checksum (16 bytes)
+static constexpr uintptr_t RVA_SendChecksum = 0x135ae0;         // void (SongSync*, MI*): builds and sends Checksum
+static constexpr size_t kClientSongSync = 0xb8;
+// Song-sync object state (a fresh one, made on connect, has all three at 0):
+static constexpr size_t kSyncHashesSent = 0x10;   // int: hashes sent so far (50 per ClientHashes message)
+static constexpr size_t kSyncSongsReceived = 0x14; // int: AvailableSongs entries received back
+static constexpr size_t kSyncSending = 0x18;      // bool: a ClientHashes transfer is running
+static ULONGLONG g_onlineResendDeadline = 0;
+static const bool g_onlineF9 = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"FST_ONLINE_F9", v, 4) && v[0] == L'0'); }();
+static bool g_onlineScanPending = false;
+static uint8_t g_checksumBefore[16];
+
+// The game's network client, but only while CHNetManager says Connected (2).
+static Il2CppObject* online_client() {
+    void* cls = *(void**)(g_base + RVA_NetManagerTypeInfo);
+    void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
+    Il2CppObject* mgr = statics ? at<Il2CppObject*>(statics, 0) : nullptr;
+    if (!unity_alive(mgr) || at<int32_t>(mgr, 0x38) != 2) return nullptr;
+    return at<Il2CppObject*>(mgr, 0x28);
+}
+
+static const uint8_t* list_checksum() {
+    void* cls = *(void**)(g_base + RVA_SongSyncTypeInfo);
+    return cls ? at<const uint8_t*>(cls, 0xb8) : nullptr;
+}
+
+static Il2CppObject* online_song_sync() {
+    Il2CppObject* client = online_client();
+    return client ? at<Il2CppObject*>(client, kClientSongSync) : nullptr;
+}
+
+// Returns true when done (sent or nothing to do), false to try again next frame.
+static bool online_resend_checksum() {
+    Il2CppObject* sync = online_song_sync();
+    if (!sync) { logf("F9 (online): no longer connected; nothing sent"); return true; }
+    const uint8_t* now = list_checksum();
+    if (now && memcmp(now, g_checksumBefore, 16) == 0) { logf("F9 (online): song list unchanged; nothing to send"); return true; }
+    if (at<uint8_t>(sync, kSyncSending)) {   // the game is mid-transfer: let it finish first
+        if (GetTickCount64() < g_onlineResendDeadline) return false;
+        logf("F9 (online): a song-list transfer never finished; not re-sending");
+        return true;
+    }
+    // Same starting state as a freshly connected session, then the game's own join-time send.
+    *(int32_t*)((uint8_t*)sync + kSyncHashesSent) = 0;
+    *(int32_t*)((uint8_t*)sync + kSyncSongsReceived) = 0;
+    *(uint8_t*)((uint8_t*)sync + kSyncSending) = 0;
+    ((void (*)(Il2CppObject*, void*))(g_base + RVA_SendChecksum))(sync, nullptr);
+    logf("F9 (online): song list changed; sent it to the server");
+    return true;
+}
+
 static void try_hotkey_scan() {
     Il2CppObject* ss = find_song_scan();
     if (!ss) { logf("F9: song scanner not found here"); return; }
     if (at<uint8_t>(ss, kSsIsScanning)) { logf("F9: already scanning"); return; }
-    if (!on_screen(at<Il2CppObject*>(ss, kSsMainMenu)) && !on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) {
+    bool online = online_client() != nullptr;
+    if (online) {
+        if (!g_onlineF9) { logf("F9: online rescan is turned off (FST_ONLINE_F9=0)"); return; }
+        Il2CppObject* sync = online_song_sync();
+        if (sync && at<uint8_t>(sync, kSyncSending)) { logf("F9: your song list is still being sent to the server; try again in a moment"); return; }
+        if (on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) { logf("F9: not in online song select, only in the lobby"); return; }
+    } else if (!on_screen(at<Il2CppObject*>(ss, kSsMainMenu)) && !on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) {
         logf("F9: only works on the main menu or song select");
         return;
+    }
+    if (online) {
+        g_onlineResendDeadline = GetTickCount64() + 120000;
+        const uint8_t* c = list_checksum();
+        if (c) memcpy(g_checksumBefore, c, 16); else memset(g_checksumBefore, 0, 16);
+        g_onlineScanPending = true;
     }
     Il2CppObject* container = at<Il2CppObject*>(ss, kSsContainer);
     if (!unity_alive(container)) { logf("F9: scan screen missing"); return; }
@@ -818,9 +891,13 @@ static void* g_songSelectClass;
 static bool is_scan_menu(Il2CppObject* self) {
     void* k = self ? self->klass : nullptr;
     if (!k) return false;
-    if (k == g_mainMenuClass || k == g_songSelectClass) return true;
     const char* n = il2cpp.class_get_name ? il2cpp.class_get_name(k) : nullptr;
     if (!n) return false;
+    if (online_client()) {
+        // Online: only the lobby screen, never song select, menus or the pause menu.
+        return g_onlineF9 && !strcmp(n, "PlayerProfileMenu");
+    }
+    if (k == g_mainMenuClass || k == g_songSelectClass) return true;
     if (!strcmp(n, "MainMenu")) { g_mainMenuClass = k; return true; }
     if (!strcmp(n, "SongSelect")) { g_songSelectClass = k; return true; }
     return false;
@@ -835,6 +912,7 @@ static void refresh_song_select_if_done(Il2CppObject* self) {
     Il2CppObject* ss = find_song_scan();
     if (!ss || at<uint8_t>(ss, kSsIsScanning)) return;  // still scanning
     Il2CppObject* songSelect = at<Il2CppObject*>(ss, kSsSongSelect);
+    if (g_onlineF9 && online_client()) { g_refreshPending = false; return; }  // online: leave song select alone
     if (!on_screen(songSelect)) { g_refreshPending = false; return; }  // it rebuilds when opened anyway
     if (self != songSelect) return;                                     // wait for song select's own Update
     g_refreshPending = false;
@@ -842,6 +920,89 @@ static void refresh_song_select_if_done(Il2CppObject* self) {
     game_SetActive(go, false, nullptr);
     game_SetActive(go, true, nullptr);
     logf("F9: song list refreshed");
+}
+
+// ---------------------------------------------------------------- debug: online message log
+// FST_NET_LOG=1 logs every online message the game sends (by type) and every
+// message type the receive dispatcher handles. For working out the lobby
+// song-list exchange; off unless that variable is set.
+static const char* const kMsgTypes[] = {
+    "None", "Chat", "Profile", "Connect", "PeerDisconnect", "SceneChange", "DisconnectRequest",
+    "Checksum", "AvailableSongs", "ClientHashes", "ReadyStatus", "GameMode", "Latency",
+    "SpectatorCount", "INISync", "HostMigration", "SceneStatus", "MatchSettings", "SongRequest",
+    "AddSong", "RemoveSong", "MenuMovement", "GameplayUpdate", "Stats", "NextSong", "Solo",
+    "ChangeTeam", "FirstMiss", "EndSetlist"};
+static const char* msg_type_name(unsigned t) { return t < sizeof kMsgTypes / sizeof *kMsgTypes ? kMsgTypes[t] : "?"; }
+static const bool g_netLog = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"FST_NET_LOG", v, 4) != 0; }();
+
+using Pass6Fn = void* (*)(void*, void*, void*, void*, void*, void*);
+using Pass3Fn = void* (*)(void*, void*, void*);
+struct NetSendHook { uintptr_t rva; uint8_t len; const char* what; Pass6Fn orig; };
+static NetSendHook g_sendHooks[4] = {
+    {0x8e00, 6, "send to peer", nullptr}, {0x8860, 6, "send to all except", nullptr},
+    {0x91a0, 6, "send", nullptr}, {0x92e0, 5, "send (2)", nullptr}};
+struct NetRecvHook { uintptr_t rva; const char* what; Pass3Fn orig; };
+static NetRecvHook g_recvHooks[5] = {
+    {0x82d0, "handler lookup", nullptr}, {0x8010, "dispatch A", nullptr}, {0x7ea0, "dispatch B", nullptr},
+    {0x8680, "dispatch C", nullptr}, {0x8250, "dispatch D", nullptr}};
+static std::mutex g_netMu;
+static std::string g_netLast;
+static int g_netRepeat = 0;
+
+static void net_log_line(const std::string& line) {
+    std::lock_guard<std::mutex> lk(g_netMu);
+    if (line == g_netLast) { g_netRepeat++; return; }
+    if (g_netRepeat) logf("net   (previous line x%d more)", g_netRepeat);
+    g_netRepeat = 0; g_netLast = line;
+    logf("net %s", line.c_str());
+}
+
+// Message classes are obfuscated, and each has several decoy "type" methods; the real
+// one is its interface slot 5. This table is what slot 5 returns for each class (this build).
+struct MsgClassType { const char* cls; int type; };
+static const MsgClassType kMsgClassTypes[] = {
+    {u8"ʾʼʸʻˀˀʲˀʹʵˀ", 27},
+    {u8"ˁʹʽʻʼʷʸʻˀʲʽ", 2},
+    {u8"ˀˁʲʳʸʷʲʳˀʿʽ", 22},
+    {u8"ʻʴʻʵʲʵʴʹʷˀʺ", 14},
+    {u8"ʾʳʺʽˁʽʻʶʽʶʵ", 7},
+    {u8"ʼʶʻʹʾʷʻʷʾˁʸ", 25},
+    {u8"ʽʲʻˁʿʾˁʸʵʲʼ", 18},
+    {u8"ʾʹˁʹʲʸʸʶʴʺʺ", 12},
+    {u8"ʶʿʷʳʾʳʶʸʻʵʽ", 24},
+    {u8"ʵʹʿʸˀʸʺʽʲʻʳ", 1},
+    {u8"ʴʶʴʲʽʹʲʿʵʲʸ", 26},
+    {u8"ʴʺʼʹʸʳˁˁˁˁʲ", 17},
+    {u8"ʹʺʿʳʽʷʺʳʹˀʼ", 16},
+    {u8"ʴʺʻʿʽʻʵʲʷʴʳ", 13},
+    {u8"ʹʷʻʺʻʴˁʷʿʷʼ", 20},
+    {u8"ʻʺʳˁʹʲʴʻˁʵˀ", 28},
+    {u8"ʾʼˁʷʺʵʳʺʵʽˁ", 23},
+    {u8"ʻʾʵʵʷʹʸʹʼʷʼ", 9},
+    {u8"ʵʴˀʵʺʿʹʿʾʺʸ", 19},
+    {u8"ʶʺʵˀʴʴʺʻʷʾʻ", 6},
+    {u8"ʻʼʻʷʳʴˁʳʽˁʳ", 3},
+    {u8"ʿʹʴʺʹʻʴʽʴʿʿ", 5},
+    {u8"ʷʶʼʽʼʴˁʿʷʷʾ", 4},
+    {u8"ʵʷʳʹʶʾʳʴʺʶˀ", 21},
+    {u8"ʽˁʲʽʵʸʶʽʹˁʶ", 10},
+    {u8"ʽˀʸˁʹʿˀʳʿʶʾ", 11},
+    {u8"ʸʳʻʵˁʵʼʿʷʷˁ", 8},
+    {u8"ʵʻʸˀˁʹʻʿʹʽʹ", 15},
+};
+static int msg_type_of(Il2CppObject* msg) {
+    if (!msg || !il2cpp.class_get_name) return -1;
+    const char* n = il2cpp.class_get_name(msg->klass);
+    for (const auto& r : kMsgClassTypes) if (n && !strcmp(n, r.cls)) return r.type;
+    return -1;
+}
+
+template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b, void* c, void* d) {
+    int t = msg_type_of((Il2CppObject*)msg);
+    const char* cls = il2cpp.class_get_name ? il2cpp.class_get_name(((Il2CppObject*)msg)->klass) : "?";
+    char from[32]; snprintf(from, sizeof from, " from GA+%llx", (unsigned long long)((uintptr_t)_ReturnAddress() - g_base));
+    net_log_line(std::string(g_sendHooks[I].what) + ": " + (t >= 0 ? msg_type_name((unsigned)t) : readable_class_name(cls)) + from);
+    return g_sendHooks[I].orig(self, msg, a, b, c, d);
 }
 
 // ---------------------------------------------------------------- background frame cap
@@ -916,10 +1077,14 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     g_f9Down = down;
     if (g_f9PendingAt) {
         if (is_scan_menu(self)) { g_f9PendingAt = 0; try_hotkey_scan(); }
-        else if (now - g_f9PendingAt > 250) { g_f9PendingAt = 0; logf("F9: ignored (not on the main menu or song select)"); }
+        else if (now - g_f9PendingAt > 250) { g_f9PendingAt = 0; logf(online_client() ? "F9: ignored (online, F9 only works in the lobby)" : "F9: ignored (not on the main menu or song select)"); }
     }
     orig_MenuUpdate(self, mi);
     if (g_refreshPending) refresh_song_select_if_done(self);
+    if (g_onlineScanPending) {
+        Il2CppObject* ss = find_song_scan();
+        if (ss && !at<uint8_t>(ss, kSsIsScanning) && online_resend_checksum()) g_onlineScanPending = false;
+    }
     background_frame_cap();
 }
 
@@ -1168,6 +1333,22 @@ static DWORD WINAPI init_thread(void*) {
             logf("background frame cap ready");
         } else {
             logf("frame-rate code is not what FST expects; background frame cap off");
+        }
+        if (g_netLog) {
+            // push rbx; push ...: whole instructions, position independent
+            static const uint8_t kSendPro[4][6] = {{0x40, 0x53, 0x56, 0x57, 0x41, 0x56}, {0x40, 0x53, 0x56, 0x57, 0x41, 0x54},
+                                                   {0x40, 0x53, 0x55, 0x57, 0x41, 0x56}, {0x40, 0x53, 0x55, 0x56, 0x57}};
+            static const uint8_t kRecvPro[4] = {0x48, 0x89, 0x5c, 0x24};  // mov [rsp+xx], rbx (5 bytes)
+            void* sendDetours[4] = {(void*)hk_NetSend<0>, (void*)hk_NetSend<1>, (void*)hk_NetSend<2>, (void*)hk_NetSend<3>};
+
+            int ok = 0;
+            for (int i = 0; i < 4; i++) {
+                uint8_t* t = (uint8_t*)(g_base + g_sendHooks[i].rva);
+                if (memcmp(t, kSendPro[i], g_sendHooks[i].len) == 0) { g_sendHooks[i].orig = (Pass6Fn)hook_prologue(nearMem, t, g_sendHooks[i].len, sendDetours[i]); ok++; }
+                else logf("debug: send hook %d skipped (bytes %02x %02x %02x %02x %02x %02x)", i, t[0], t[1], t[2], t[3], t[4], t[5]);
+            }
+            // (A hook on the generic message reader at 0x5e2e70 crashed: it doesn't always return a message object.)
+            logf("debug: online message log on (%d of 4 send hooks)", ok);
         }
     } else {
         logf("F9 hotkey code is not what FST expects; off");
