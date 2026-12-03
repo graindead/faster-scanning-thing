@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.4.0
 
 - **Faster song list upload.** Joining a server (or rescanning in a lobby) sends your song list
   about 10× faster: 30,000 songs went from about 20 seconds to about 2. Same messages, same

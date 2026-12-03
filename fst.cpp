@@ -40,7 +40,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.3.0";
+static const char* kVersion = "1.4.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
