@@ -8,6 +8,11 @@
   on a private server (was 2.2 s) and 1.4 s on an official one (was 2.3 s).
   `FST_SEND_CHUNKS=10` brings back the v1.4.0 behaviour.
 - `FST.log` now records how long the server took to answer for the whole song list.
+- **Faster rescans.** When a scan starts, FST lists the Songs folder once on several threads and
+  answers the game's per-song file checks, its folder walk and its folder listings from that.
+  An F9 rescan of an unchanged 31,000-chart library went from about 6.2 s to 3.9 s the first
+  time in a session (it checks its folder walk against the game's own once) and about 2.8 s
+  after that, with the same song cache. `FST_SNAPSHOT=0` turns this off.
 - **Folder listings reused.** The background reader already lists each song folder, so the scan
   now uses that list instead of listing every folder a second time. The scan loop went from
   about 45 s to 40–41 s on a 31,000-chart library, with the same song cache. The first 200

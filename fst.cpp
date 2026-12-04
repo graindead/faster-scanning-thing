@@ -578,7 +578,11 @@ static void pf_stop() {
 }
 
 static void hk_Collect(Il2CppObject* self, void* mi) {
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
     orig_Collect(self, mi);
+    QueryPerformanceCounter(&t1);
+    Il2CppObject* set = at<Il2CppObject*>(self, kScannerPathSet);
+    logf("folder collection: %.2f s, %d paths", (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, set ? at<int32_t>(set, 0x20) : -1);
     if (t_inScanLoop && !g_pf) pf_start(self);
 }
 
@@ -608,6 +612,274 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
     p->bytesHits++;
     if (f->chart) t_lastChart = std::move(f);
     return a;
+}
+
+// ---------------------------------------------------------------- Songs tree snapshot
+// A scan starts by loading songcache.bin (RVA 0xc60b0), which checks each
+// cached song's song.ini and chart on disk one call at a time, then walks the
+// whole Songs tree with Directory.EnumerateFiles(root, "*", recursive options)
+// to find song folders, then lists each folder again in the scan loop. FST
+// lists the Songs tree once when the cache load starts, on several threads,
+// and answers those three from it:
+//   - FileSystem.FillAttributeInfo for files in the tree (the cache load);
+//     the first 300 answers are compared with GetFileAttributesEx;
+//   - the recursive EnumerateFiles, in the same order the game's enumerator
+//     produces (breadth-first, each folder in the OS's order); the first one
+//     each session is compared with the game's own walk;
+//   - the per-folder EnumerateFiles in the scan loop (checked as below).
+// Any difference switches that part off for the rest of the session.
+static constexpr uintptr_t RVA_CacheLoad = 0xc60b0;          // void (Scanner*, bool, MI*)
+static const uint8_t kCacheLoadPrologue[9] = {0x88, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4c, 0x24, 0x08};
+static constexpr uintptr_t RVA_EnumerateFiles3 = 0x1b21340;  // IEnumerable<string> (string, string, EnumerationOptions, MI*)
+static const uint8_t kEnumerateFiles3Prologue[7] = {0x48, 0x83, 0xec, 0x38, 0x4d, 0x8b, 0xc8};
+static constexpr uintptr_t RVA_GlobalVariablesTypeInfo = 0x3d081c8;  // static field 1 (0x8) = instance; +0x98 = List<string> song folders
+using CacheLoadFn = void (*)(Il2CppObject*, bool, void*);
+using EnumFiles3Fn = Il2CppObject* (*)(Il2CppString*, Il2CppString*, Il2CppObject*, void*);
+static CacheLoadFn orig_CacheLoad;
+static EnumFiles3Fn orig_EnumerateFiles3;
+
+struct SnapEnt { std::u16string name; WIN32_FILE_ATTRIBUTE_DATA data; };
+struct SnapDir { std::vector<SnapEnt> ents; bool ok = false; };
+struct Snapshot {
+    std::unordered_map<std::u16string, SnapDir> dirs;                       // pf_key of the folder path
+    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> files;    // pf_key of the file path (files only)
+    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> subdirs;  // folders, as their parent lists them
+    bool complete = true;
+    std::vector<std::pair<std::u16string, DWORD>> failed;  // first few folders that couldn't be listed
+    DWORD thread = 0;
+    ULONGLONG created = 0;
+    std::atomic<ULONGLONG> lastUse{0};
+};
+static std::atomic<Snapshot*> g_snap{nullptr};
+static std::atomic<bool> g_snapAttrOff{false}, g_snapWalkOff{false};
+static std::atomic<int> g_snapAttrChecked{0}, g_snapDirChecked{0};
+static std::atomic<bool> g_snapDirOff{false};
+static const bool g_snapEnabled = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"FST_SNAPSHOT", v, 4) && v[0] == L'0'); }();
+static std::atomic<uint64_t> g_dirListHits{0};
+static std::atomic<bool> g_snapWalkVerified{false};
+static std::atomic<uint64_t> g_snapAttrHits{0}, g_snapListHits{0};
+static constexpr int kSnapAttrChecks = 300;
+
+static void snap_free() { delete g_snap.exchange(nullptr); }
+
+static thread_local bool t_snapWanted = false;
+static thread_local bool t_inCacheLoad = false;
+static Snapshot* build_snapshot();
+
+// The snapshot, if it belongs to this thread's scan (taken now if this scan wants one and has none yet).
+static Snapshot* my_snap() {
+    Snapshot* sn = g_snap.load(std::memory_order_acquire);
+    if ((!sn || sn->thread != GetCurrentThreadId()) && t_snapWanted) { t_snapWanted = false; sn = build_snapshot(); }
+    if (!sn || sn->thread != GetCurrentThreadId()) return nullptr;
+    sn->lastUse = GetTickCount64();
+    return sn;
+}
+
+static std::u16string dir_key(const char16_t* s, size_t n) {
+    while (n > 3 && (s[n - 1] == u'\\' || s[n - 1] == u'/')) n--;
+    return pf_key(s, n);
+}
+
+static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
+    auto* sn = new Snapshot();
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::u16string> q;
+    int busy = 0;
+    size_t ndirs = 0;
+    bool abort = false;
+    for (const auto& r : roots) {
+        size_t n = r.size();
+        while (n > 3 && (r[n - 1] == u'\\' || r[n - 1] == u'/')) n--;
+        q.emplace_back(r.substr(0, n));
+    }
+    auto worker = [&] {
+        for (;;) {
+            std::u16string dir;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return abort || !q.empty() || busy == 0; });
+                if (abort || q.empty()) return;
+                dir = std::move(q.front());
+                q.pop_front();
+                busy++;
+            }
+            SnapDir sd;
+            std::vector<std::u16string> subs;
+            // \\?\ form, so folders past MAX_PATH can be listed too (the game's own code handles those)
+            std::u16string pattern = dir + u"\\*";
+            for (auto& c : pattern) if (c == u'/') c = u'\\';
+            if (pattern.size() > 2 && pattern[1] == u':') pattern.insert(0, u"\\\\?\\");
+            else if (pattern.compare(0, 2, u"\\\\") == 0 && pattern.compare(0, 4, u"\\\\?\\") != 0) pattern.replace(0, 2, u"\\\\?\\UNC\\");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const char16_t* nm = (const char16_t*)fd.cFileName;
+                    bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if (isDir && nm[0] == u'.' && (nm[1] == 0 || (nm[1] == u'.' && nm[2] == 0))) continue;
+                    SnapEnt e;
+                    e.name = nm;
+                    e.data.dwFileAttributes = fd.dwFileAttributes;
+                    e.data.ftCreationTime = fd.ftCreationTime;
+                    e.data.ftLastAccessTime = fd.ftLastAccessTime;
+                    e.data.ftLastWriteTime = fd.ftLastWriteTime;
+                    e.data.nFileSizeHigh = fd.nFileSizeHigh;
+                    e.data.nFileSizeLow = fd.nFileSizeLow;
+                    if (isDir) subs.push_back(dir + u"\\" + e.name);
+                    sd.ents.push_back(std::move(e));
+                } while (FindNextFileW(h, &fd));
+                err = GetLastError();
+                sd.ok = err == ERROR_NO_MORE_FILES;
+                FindClose(h);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!sd.ok) { sn->complete = false; if (sn->failed.size() < 5) sn->failed.emplace_back(dir, err); }
+                for (auto& sub : subs) q.push_back(std::move(sub));
+                if (++ndirs > 2000000) abort = true;  // a link loop, most likely
+                sn->dirs.emplace(dir_key(dir.data(), dir.size()), std::move(sd));
+                busy--;
+            }
+            cv.notify_all();
+        }
+    };
+    unsigned n = std::max(2u, std::min(12u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> ths;
+    for (unsigned i = 0; i < n; i++) ths.emplace_back(worker);
+    for (auto& t : ths) t.join();
+    if (abort) { delete sn; return nullptr; }
+    size_t nfiles = 0;
+    for (auto& kv : sn->dirs) nfiles += kv.second.ents.size();
+    sn->files.reserve(nfiles);
+    for (auto& kv : sn->dirs)
+        for (auto& e : kv.second.ents)
+            (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? sn->subdirs : sn->files)
+                .emplace(kv.first + u"\\" + pf_key(e.name.data(), e.name.size()), e.data);
+    return sn;
+}
+
+// The path in the form Windows takes for any length (what .NET does for long paths).
+static std::u16string os_path(std::u16string p) {
+    for (auto& c : p) if (c == u'/') c = u'\\';
+    if (p.size() >= MAX_PATH - 12 && p.size() > 2 && p[1] == u':') p.insert(0, u"\\\\?\\");
+    return p;
+}
+
+static std::vector<std::u16string> song_roots() {
+    std::vector<std::u16string> out;
+    void* cls = *(void**)(g_base + RVA_GlobalVariablesTypeInfo);
+    void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
+    Il2CppObject* gv = statics ? at<Il2CppObject*>(statics, 0x8) : nullptr;
+    Il2CppObject* list = gv ? at<Il2CppObject*>(gv, 0x98) : nullptr;
+    Il2CppArray* items = list ? at<Il2CppArray*>(list, 0x10) : nullptr;
+    int32_t size = list ? at<int32_t>(list, 0x18) : 0;
+    if (!items || size <= 0 || (uintptr_t)size > items->max_length) return out;
+    auto** e = (Il2CppString**)((uint8_t*)items + kArrayData);
+    for (int32_t i = 0; i < size; i++)
+        if (e[i] && e[i]->length > 0) out.emplace_back(e[i]->chars, (size_t)e[i]->length);
+    return out;
+}
+
+// Builds the snapshot for this thread's scan (called the first time something needs it).
+static Snapshot* build_snapshot() {
+    std::vector<std::u16string> roots = song_roots();
+    if (roots.empty()) return nullptr;
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    Snapshot* sn = take_snapshot(roots);
+    QueryPerformanceCounter(&t1);
+    if (!sn) { logf("songs snapshot: too many folders (a link loop?); not used"); return nullptr; }
+    sn->thread = GetCurrentThreadId();
+    sn->created = sn->lastUse = GetTickCount64();
+    logf("songs snapshot: %zu folders, %zu files in %.2f s%s", sn->dirs.size(), sn->files.size(),
+         (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, sn->complete ? "" : " (some folders couldn't be listed)");
+    for (auto& fl : sn->failed) {
+        std::string u8;
+        for (char16_t c : fl.first) u8 += c < 128 ? (char)c : '?';
+        logf("  couldn't list %s (error %lu)", u8.c_str(), fl.second);
+    }
+    delete g_snap.exchange(sn);
+    return sn;
+}
+
+static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
+    snap_free();
+    t_snapWanted = g_snapEnabled;  // a scan may follow; the snapshot is taken when first needed
+    uint64_t h0 = g_snapAttrHits, d0 = g_dirListHits;
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    struct Guard { ~Guard() { t_inCacheLoad = false; } } guard;
+    t_inCacheLoad = true;
+    orig_CacheLoad(self, arg, mi);
+    QueryPerformanceCounter(&t1);
+    logf("song cache load (%d): %.2f s, file and folder checks answered from the snapshot %llu, folder listings %llu", (int)arg,
+         (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, (unsigned long long)(g_snapAttrHits - h0),
+         (unsigned long long)(g_dirListHits - d0));
+}
+
+// Called from the menu code: a snapshot nobody has used for a minute isn't needed any more.
+static void snap_expire() {
+    Snapshot* sn = g_snap.load(std::memory_order_acquire);
+    if (sn && GetTickCount64() - sn->lastUse > 60000) delete g_snap.exchange(nullptr);
+}
+
+static bool under_song_root(Il2CppString* path) {
+    std::u16string k = pf_key(path->chars, (size_t)path->length);
+    for (auto& r : song_roots()) {
+        std::u16string rk = dir_key(r.data(), r.size());
+        if (k.size() > rk.size() && k.compare(0, rk.size(), rk) == 0 && k[rk.size()] == u'\\') return true;
+    }
+    return false;
+}
+
+static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data) {
+    if (g_snapAttrOff || !path || !data || path->length <= 0) return false;
+    if (t_snapWanted && !under_song_root(path)) return false;  // don't take the snapshot for files outside the Songs folders
+    Snapshot* sn = my_snap();
+    if (!sn) return false;
+    std::u16string key = dir_key(path->chars, (size_t)path->length);
+    auto it = sn->files.find(key);
+    if (it == sn->files.end()) {
+        // Folders: only while the cache is loading, which only asks whether each song folder
+        // exists (a folder's times as listed by its parent can lag behind, so they aren't trusted).
+        if (!t_inCacheLoad || g_snapDirOff) return false;
+        auto d = sn->subdirs.find(key);
+        if (d == sn->subdirs.end()) return false;
+        if (g_snapDirChecked.load() < kSnapAttrChecks) {
+            g_snapDirChecked++;
+            WIN32_FILE_ATTRIBUTE_DATA real;
+            std::u16string p = os_path(std::u16string(path->chars, (size_t)path->length));
+            if (!GetFileAttributesExW((LPCWSTR)p.c_str(), GetFileExInfoStandard, &real) || real.dwFileAttributes != d->second.dwFileAttributes) {
+                g_snapDirOff = true;
+                logf("snapshot folder-check self-check FAILED; the game checks folders itself from now on");
+                return false;
+            }
+            if (g_snapDirChecked.load() == kSnapAttrChecks) logf("snapshot folder-check self-check passed (%d folders)", kSnapAttrChecks);
+        }
+        *data = d->second;
+        g_snapAttrHits++;
+        return true;
+    }
+    if (g_snapAttrChecked.load() < kSnapAttrChecks) {
+        g_snapAttrChecked++;
+        std::u16string p = os_path(std::u16string(path->chars, (size_t)path->length));
+        WIN32_FILE_ATTRIBUTE_DATA real;
+        const WIN32_FILE_ATTRIBUTE_DATA& m = it->second;
+        bool same = GetFileAttributesExW((LPCWSTR)p.c_str(), GetFileExInfoStandard, &real) &&
+                    real.dwFileAttributes == m.dwFileAttributes && real.nFileSizeHigh == m.nFileSizeHigh &&
+                    real.nFileSizeLow == m.nFileSizeLow &&
+                    memcmp(&real.ftLastWriteTime, &m.ftLastWriteTime, sizeof(FILETIME)) == 0 &&
+                    memcmp(&real.ftCreationTime, &m.ftCreationTime, sizeof(FILETIME)) == 0;
+        if (!same) {
+            g_snapAttrOff = true;
+            logf("snapshot file-check self-check FAILED; the game checks files itself from now on");
+            return false;
+        }
+        if (g_snapAttrChecked.load() == kSnapAttrChecks) logf("snapshot file-check self-check passed (%d files)", kSnapAttrChecks);
+    }
+    *data = it->second;
+    g_snapAttrHits++;
+    return true;
 }
 
 // ---------------------------------------------------------------- folder listings
@@ -646,9 +918,8 @@ static Il2CppArray* make_path_array(Il2CppString* folder, const std::vector<std:
 }
 
 // Runs the game's own EnumerateFiles to the end. Returns false if anything unusual happens.
-static bool game_listing(Il2CppString* folder, std::vector<std::u16string>& out) {
+static bool run_enumerable(Il2CppObject* en, std::vector<std::u16string>& out) {
     try {
-        Il2CppObject* en = orig_EnumerateFiles(folder, nullptr);
         if (!en) return false;
         void* ge = il2cpp.class_get_method_from_name(en->klass, "GetEnumerator", 0);
         if (!ge) return false;
@@ -670,7 +941,208 @@ static bool game_listing(Il2CppString* folder, std::vector<std::u16string>& out)
     }
 }
 
+static bool game_listing(Il2CppString* folder, std::vector<std::u16string>& out) {
+    try { return run_enumerable(orig_EnumerateFiles(folder, nullptr), out); } catch (...) { return false; }
+}
+
+static Il2CppArray* make_string_array(const std::vector<std::u16string>& v) {
+    Il2CppArray* arr = p_array_new(g_stringClass, v.size());
+    if (!arr) return nullptr;
+    auto** slots = (void**)((uint8_t*)arr + kArrayData);
+    for (size_t i = 0; i < v.size(); i++) {
+        Il2CppString* str = p_string_new_utf16(v[i].data(), (int32_t)v[i].size());
+        if (!str) return nullptr;
+        p_wbarrier_arr(arr, &slots[i], str);
+    }
+    return arr;
+}
+
+// Directory.EnumerateFiles(root, "*", options) with RecurseSubdirectories, from the snapshot.
+static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* pattern, Il2CppObject* opts, void* mi) {
+    if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
+    Snapshot* sn = (g_snapWalkOff || !g_stringClass) ? nullptr : my_snap();
+    if (!sn || !sn->complete || !path || path->length <= 0 || !pattern || !opts) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    if (pattern->length != 1 || pattern->chars[0] != u'*') return orig_EnumerateFiles3(path, pattern, opts, mi);
+    bool recurse = at<uint8_t>(opts, 0x10) != 0, special = at<uint8_t>(opts, 0x24) != 0;
+    uint32_t skip = at<uint32_t>(opts, 0x18);
+    if (!recurse || special || (skip & FILE_ATTRIBUTE_READONLY)) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    std::u16string rootKey = dir_key(path->chars, (size_t)path->length);
+    if (!sn->dirs.count(rootKey)) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    // Same order as the game's enumerator: breadth-first, each folder's entries in OS order;
+    // entries with a skipped attribute are neither returned nor descended into.
+    std::u16string base(path->chars, (size_t)path->length);
+    char16_t last = base.back();
+    if (last != u'\\' && last != u'/') base += u'\\';
+    std::vector<std::u16string> out;
+    std::deque<std::pair<std::u16string, std::u16string>> q;  // folder key, path relative to the root
+    q.emplace_back(rootKey, std::u16string());
+    while (!q.empty()) {
+        auto [key, rel] = std::move(q.front());
+        q.pop_front();
+        auto it = sn->dirs.find(key);
+        if (it == sn->dirs.end() || !it->second.ok) return orig_EnumerateFiles3(path, pattern, opts, mi);
+        for (const SnapEnt& e : it->second.ents) {
+            if (skip & e.data.dwFileAttributes) continue;
+            if (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                q.emplace_back(key + u"\\" + pf_key(e.name.data(), e.name.size()), rel.empty() ? e.name : rel + u"\\" + e.name);
+                continue;
+            }
+            std::u16string full = base;
+            if (!rel.empty()) { full += rel; full += u'\\'; }
+            full += e.name;
+            out.push_back(std::move(full));
+        }
+    }
+    // Each Songs folder is checked the first time it's walked in a session (an empty result is
+    // returned but checked again next time).
+    static std::mutex verifiedMu;
+    static std::vector<std::u16string> verified;
+    bool known;
+    { std::lock_guard<std::mutex> lk(verifiedMu); known = std::find(verified.begin(), verified.end(), rootKey) != verified.end(); }
+    if (!known) {
+        std::vector<std::u16string> theirs;
+        bool ok = false;
+        try { ok = run_enumerable(orig_EnumerateFiles3(path, pattern, opts, mi), theirs); } catch (...) { ok = false; }
+        if (!ok || theirs != out) {
+            size_t i = 0;
+            while (i < theirs.size() && i < out.size() && theirs[i] == out[i]) i++;
+            g_snapWalkOff = true;
+            logf("folder walk self-check FAILED (%zu vs %zu files, first difference at %zu); the game walks the folders itself from now on",
+                 out.size(), theirs.size(), i);
+            return orig_EnumerateFiles3(path, pattern, opts, mi);
+        }
+        if (!out.empty()) { std::lock_guard<std::mutex> lk(verifiedMu); verified.push_back(rootKey); }
+        logf("folder walk self-check passed (%zu files)", out.size());
+    }
+    Il2CppArray* arr = make_string_array(out);
+    if (!arr) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    return (Il2CppObject*)arr;
+}
+
+// DirectoryInfo.EnumerateFiles() (the cache load lists every cached song's folder this way):
+// FileInfo objects built the way the game's enumerator builds them (FileSystemInfo.Create:
+// the internal FileInfo constructor with isNormalized, then the listing's file data).
+static constexpr uintptr_t RVA_DirInfoEnumerateFiles = 0x1b20420;  // IEnumerable<FileInfo> (DirectoryInfo*, MI*)
+static const uint8_t kDirInfoEnumerateFilesPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
+static constexpr uintptr_t RVA_FileInfoCtorInternal = 0x1b22430;  // void (FileInfo*, string originalPath, string fullPath, string fileName, bool isNormalized, MI*)
+static constexpr size_t kFsiData = 0x18, kFsiDataInit = 0x3c, kFsiFullPath = 0x40, kFsiOriginalPath = 0x48, kFsiName = 0x50;
+using DirEnumFn = Il2CppObject* (*)(Il2CppObject*, void*);
+static DirEnumFn orig_DirInfoEnumerateFiles;
+static void* g_fileInfoClass;
+static std::atomic<bool> g_dirListOff{false};
+static std::atomic<int> g_dirListChecked{0};
+
+static bool same_str(Il2CppString* a, Il2CppString* b) {
+    return a && b && a->length == b->length && memcmp(a->chars, b->chars, (size_t)a->length * 2) == 0;
+}
+
+// Compares the game's own listing with ours, element by element (nothing is kept between steps).
+static bool dir_listing_matches(Il2CppObject* self, Il2CppArray* ours) {
+    try {
+        Il2CppObject* en = orig_DirInfoEnumerateFiles(self, nullptr);
+        if (!en) return false;
+        void* ge = il2cpp.class_get_method_from_name(en->klass, "GetEnumerator", 0);
+        if (!ge) return false;
+        Il2CppObject* it = ((Il2CppObject * (*)(Il2CppObject*, void*))*(void**)ge)(en, ge);
+        if (!it) return false;
+        void* mn = il2cpp.class_get_method_from_name(it->klass, "MoveNext", 0);
+        void* gc = il2cpp.class_get_method_from_name(it->klass, "get_Current", 0);
+        if (!mn || !gc) return false;
+        auto** slots = (Il2CppObject**)((uint8_t*)ours + kArrayData);
+        size_t i = 0;
+        while (((bool (*)(Il2CppObject*, void*))*(void**)mn)(it, mn)) {
+            Il2CppObject* t = ((Il2CppObject * (*)(Il2CppObject*, void*))*(void**)gc)(it, gc);
+            if (!t || i >= ours->max_length) return false;
+            Il2CppObject* o = slots[i++];
+            if (t->klass != o->klass || !same_str(at<Il2CppString*>(t, kFsiFullPath), at<Il2CppString*>(o, kFsiFullPath)) ||
+                !same_str(at<Il2CppString*>(t, kFsiOriginalPath), at<Il2CppString*>(o, kFsiOriginalPath)) ||
+                !same_str(at<Il2CppString*>(t, kFsiName), at<Il2CppString*>(o, kFsiName)) ||
+                at<int32_t>(t, kFsiDataInit) != at<int32_t>(o, kFsiDataInit))
+                return false;
+            auto* a = (WIN32_FILE_ATTRIBUTE_DATA*)((uint8_t*)t + kFsiData);
+            auto* b = (WIN32_FILE_ATTRIBUTE_DATA*)((uint8_t*)o + kFsiData);
+            if (a->dwFileAttributes != b->dwFileAttributes || a->nFileSizeHigh != b->nFileSizeHigh || a->nFileSizeLow != b->nFileSizeLow ||
+                memcmp(&a->ftLastWriteTime, &b->ftLastWriteTime, sizeof(FILETIME)) || memcmp(&a->ftCreationTime, &b->ftCreationTime, sizeof(FILETIME)))
+                return false;
+        }
+        return i == ours->max_length;
+    } catch (...) {
+        return false;
+    }
+}
+
+static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
+    Snapshot* sn = (g_dirListOff || !self || !il2cpp.object_new) ? nullptr : my_snap();
+    if (!sn) return orig_DirInfoEnumerateFiles(self, mi);
+    if (!g_fileInfoClass) g_fileInfoClass = p_class_from_name(p_get_corlib(), "System.IO", "FileInfo");
+    if (!g_stringClass) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
+    Il2CppString* full = at<Il2CppString*>(self, kFsiFullPath);
+    if (!g_fileInfoClass || !g_stringClass || !full || full->length <= 0) return orig_DirInfoEnumerateFiles(self, mi);
+    auto d = sn->dirs.find(dir_key(full->chars, (size_t)full->length));
+    if (d == sn->dirs.end() || !d->second.ok) return orig_DirInfoEnumerateFiles(self, mi);
+    size_t n = 0;
+    for (const SnapEnt& e : d->second.ents) if (!(e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) n++;
+    Il2CppArray* arr = p_array_new(g_fileInfoClass, n);
+    if (!arr) return orig_DirInfoEnumerateFiles(self, mi);
+    // Path.Join(the folder's full path without a trailing separator, name)
+    std::u16string dir(full->chars, (size_t)full->length);
+    while (dir.size() > 3 && (dir.back() == u'\\' || dir.back() == u'/')) dir.pop_back();
+    bool sep = dir.back() == u'\\' || dir.back() == u'/';
+    auto ctor = (void (*)(Il2CppObject*, Il2CppString*, Il2CppString*, Il2CppString*, bool, void*))(g_base + RVA_FileInfoCtorInternal);
+    auto** slots = (void**)((uint8_t*)arr + kArrayData);
+    size_t i = 0;
+    for (const SnapEnt& e : d->second.ents) {
+        if (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::u16string p = dir;
+        if (!sep) p += u'\\';
+        p += e.name;
+        Il2CppString* ps = p_string_new_utf16(p.data(), (int32_t)p.size());
+        Il2CppString* ns = p_string_new_utf16(e.name.data(), (int32_t)e.name.size());
+        Il2CppObject* fi = il2cpp.object_new(g_fileInfoClass);
+        if (!ps || !ns || !fi) return orig_DirInfoEnumerateFiles(self, mi);
+        ctor(fi, ps, nullptr, ns, true, nullptr);
+        memcpy((uint8_t*)fi + kFsiData, &e.data, sizeof(WIN32_FILE_ATTRIBUTE_DATA));
+        *(int32_t*)((uint8_t*)fi + kFsiDataInit) = 0;
+        p_wbarrier_arr(arr, &slots[i++], fi);
+    }
+    if (g_dirListChecked.load() < kListChecks) {
+        g_dirListChecked++;
+        if (!dir_listing_matches(self, arr)) {
+            g_dirListOff = true;
+            logf("FileInfo listing self-check FAILED; the game lists folders itself from now on");
+            return orig_DirInfoEnumerateFiles(self, mi);
+        }
+        if (g_dirListChecked.load() == kListChecks) logf("FileInfo listing self-check passed (%d folders)", kListChecks);
+    }
+    g_dirListHits++;
+    return (Il2CppObject*)arr;
+}
+
 static Il2CppObject* hk_EnumerateFiles(Il2CppString* path, void* mi) {
+    // From the snapshot when there is one (the same check as the prefetch listings below applies).
+    if (Snapshot* sn = (!g_listOff && g_stringClass && t_inScanLoop && path && path->length > 0) ? my_snap() : nullptr) {
+        auto it = sn->dirs.find(dir_key(path->chars, (size_t)path->length));
+        if (it != sn->dirs.end() && it->second.ok) {
+            std::vector<std::u16string> names;
+            for (const SnapEnt& e : it->second.ents)
+                if (!(e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(e.name);
+            if (Il2CppArray* arr = make_path_array(path, names)) {
+                bool ok = true;
+                if (g_listChecked.load() < kListChecks) {
+                    g_listChecked++;
+                    std::vector<std::u16string> theirs;
+                    ok = game_listing(path, theirs) && theirs.size() == names.size();
+                    auto** slots = (Il2CppString**)((uint8_t*)arr + kArrayData);
+                    for (size_t i = 0; ok && i < theirs.size(); i++)
+                        ok = theirs[i].size() == (size_t)slots[i]->length && memcmp(theirs[i].data(), slots[i]->chars, theirs[i].size() * 2) == 0;
+                    if (!ok) { g_listOff = true; logf("folder listing self-check FAILED; the game lists folders itself from now on"); return orig_EnumerateFiles(path, mi); }
+                    if (g_listChecked.load() == kListChecks) logf("folder listing self-check passed (%d folders)", kListChecks);
+                }
+                g_snapListHits++;
+                return (Il2CppObject*)arr;
+            }
+        }
+    }
     Prefetch* p = g_pf.load(std::memory_order_acquire);
     if (!p || !t_inScanLoop || g_listOff || !g_stringClass || !path || path->length <= 0) return orig_EnumerateFiles(path, mi);
     Prefetch::Listing listing;
@@ -809,6 +1281,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
 }
 
 static int32_t hk_FillAttr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data, bool errOnNotFound, void* mi) {
+    if (!t_inWriteCache && snap_answer_attr(path, data)) return 0;
     if (t_inWriteCache && t_attrs && path && data) {
         auto it = t_attrs->find(attr_key(path->chars, (size_t)path->length));
         if (it != t_attrs->end()) { *data = it->second; g_attrHits++; return 0; }
@@ -1185,7 +1658,6 @@ template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b
 // game's own setup with the same argument the game used, restoring its state.
 // FST_BACKGROUND_FPS=<n> picks another cap; 0 turns this off.
 static constexpr uintptr_t RVA_ApplyFrameRate = 0x3a1340;     // void (GlobalVariables*, bool forceVsync, MI*)
-static constexpr uintptr_t RVA_GlobalVariablesTypeInfo = 0x3d081c8;  // static field 0x8 = instance
 static constexpr uintptr_t RVA_SetVSyncCount = 0x288c4d0;     // void (int, MI*)
 static constexpr uintptr_t RVA_GetVSyncCount = 0x288c460;     // int (MI*)
 static constexpr uintptr_t RVA_SetTargetFrameRate = 0x28794f0; // void (int, MI*)
@@ -1254,6 +1726,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
         if (ss && !at<uint8_t>(ss, kSsIsScanning) && online_resend_checksum()) g_onlineScanPending = false;
     }
     sync_report_if_due();
+    snap_expire();
     background_frame_cap();
 }
 
@@ -1300,13 +1773,15 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
 static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     uint64_t f0 = g_fast, s0 = g_slow, p0 = g_poolNonEmpty, m0 = g_md5Fast, g0 = g_getFast, o0 = g_getOrig;
     ULONGLONG t0 = GetTickCount64();
-    struct Guard { ~Guard() { t_inScanLoop = false; pf_stop(); } } guard;
+    struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
+    uint64_t sl0 = g_snapListHits;
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
     logf("full scan loop: %.1f s, pooled objects made fast %llu, via Activator %llu, non-empty pool lookups %llu, native MD5 %llu",
          (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
          (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));
     logf("pool Get: fast path %llu, game's Get %llu", (unsigned long long)(g_getFast - g0), (unsigned long long)(g_getOrig - o0));
+    logf("folder listings from the snapshot: %llu", (unsigned long long)(g_snapListHits - sl0));
     if (g_countTypes) log_type_counts("this scan");
 }
 
@@ -1457,6 +1932,23 @@ static DWORD WINAPI init_thread(void*) {
         if (p_string_new_utf16 && p_wbarrier_arr && memcmp(ef, kEnumerateFilesPrologue, sizeof kEnumerateFilesPrologue) == 0) {
             orig_EnumerateFiles = (EnumFilesFn)hook_prologue(nearMem, ef, sizeof kEnumerateFilesPrologue, (void*)hk_EnumerateFiles);
             logf("patched folder listings");
+            uint8_t* cl = (uint8_t*)(g_base + RVA_CacheLoad);
+            uint8_t* e3 = (uint8_t*)(g_base + RVA_EnumerateFiles3);
+            if (memcmp(cl, kCacheLoadPrologue, sizeof kCacheLoadPrologue) == 0 &&
+                memcmp(e3, kEnumerateFiles3Prologue, sizeof kEnumerateFiles3Prologue) == 0) {
+                orig_CacheLoad = (CacheLoadFn)hook_prologue(nearMem, cl, sizeof kCacheLoadPrologue, (void*)hk_CacheLoad);
+                orig_EnumerateFiles3 = (EnumFiles3Fn)hook_prologue(nearMem, e3, sizeof kEnumerateFiles3Prologue, (void*)hk_EnumerateFiles3);
+                logf("patched cache load and folder walk (songs snapshot)");
+                uint8_t* de = (uint8_t*)(g_base + RVA_DirInfoEnumerateFiles);
+                if (memcmp(de, kDirInfoEnumerateFilesPrologue, sizeof kDirInfoEnumerateFilesPrologue) == 0) {
+                    orig_DirInfoEnumerateFiles = (DirEnumFn)hook_prologue(nearMem, de, sizeof kDirInfoEnumerateFilesPrologue, (void*)hk_DirInfoEnumerateFiles);
+                    logf("patched FileInfo listings");
+                } else {
+                    logf("FileInfo listing code is not what FST expects; off");
+                }
+            } else {
+                logf("cache load / folder walk code is not what FST expects; songs snapshot off");
+            }
         } else {
             logf("folder listing code is not what FST expects; off");
         }

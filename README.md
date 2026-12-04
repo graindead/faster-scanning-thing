@@ -106,6 +106,7 @@ starting the game:
 |---|---|---|
 | `FST_ONLINE_F9` | on | `0` turns off F9 in online lobbies |
 | `FST_SEND_CHUNKS` | all | song-list batches sent per frame online, instead of all at once; `1` is the game's own pace, `0` turns it off |
+| `FST_SNAPSHOT` | on | `0` turns off the one-listing-per-scan shortcut (see How it works) |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 
 ## Game version
@@ -142,6 +143,15 @@ The background thread from the previous step has already listed that folder (it 
 to know what to read), so FST hands the game the same list instead of asking Windows again. For
 the first 200 folders of each scan FST also lets the game list them itself and compares the two;
 if they ever differed, it would stop doing this for the rest of the session.
+
+**One listing of the Songs folder.** Before scanning, the game loads its song cache and checks,
+one file at a time, that every cached song's `song.ini`, chart and folder are still there and
+unchanged (about 90,000 checks), and lists every cached song's folder. Then it walks the whole
+Songs folder to find song folders. When a scan starts, FST lists the Songs folder once, on several
+threads (about half a second for 33,000 folders), and answers all of those from that listing. It
+checks the first 300 answers of each kind against Windows, compares the first folder walk of each
+session with the game's own walk in full, and switches any part off for the rest of the session
+if anything differs. `FST_SNAPSHOT=0` turns this off.
 
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
 background thread. FST only uses a precomputed result after checking the bytes are identical. The
