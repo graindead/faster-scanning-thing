@@ -414,6 +414,7 @@ static Il2CppArray* (*p_array_new)(void* elemClass, uintptr_t n);
 static void* (*p_get_corlib)();
 static void* (*p_class_from_name)(void* image, const char* ns, const char* name);
 static void* g_byteClass;
+static void* g_stringClass;
 
 struct PfFile {
     int idx = 0;
@@ -426,12 +427,14 @@ struct Prefetch {
     std::mutex mu;
     std::condition_variable cv;
     std::unordered_map<std::u16string, std::unique_ptr<PfFile>> files;
+    struct Listing { int idx; std::vector<std::u16string> names; };
+    std::unordered_map<std::u16string, Listing> listings;  // folder -> its files, in the OS's order
     std::deque<std::pair<int, std::u16string>> order;
     size_t bytes = 0;
     int consumer = -1;   // highest folder index the game has asked about
     bool stop = false;
     std::thread th;
-    std::atomic<uint64_t> textHits{0}, bytesHits{0}, md5Hits{0}, misses{0};
+    std::atomic<uint64_t> textHits{0}, bytesHits{0}, md5Hits{0}, misses{0}, listServed{0}, listMiss{0};
 };
 static std::atomic<Prefetch*> g_pf{nullptr};
 static thread_local bool t_inScanLoop = false;
@@ -479,6 +482,8 @@ static void pf_worker(Prefetch* p) {
             std::unique_lock<std::mutex> lk(p->mu);
             p->cv.wait(lk, [&] { return p->stop || (i <= p->consumer + kAheadFolders && p->bytes < kMaxBytes); });
             if (p->stop) return;
+            for (auto it = p->listings.begin(); it != p->listings.end();)
+                it = it->second.idx < p->consumer - 2 ? p->listings.erase(it) : std::next(it);
             while (!p->order.empty() && p->order.front().first < p->consumer - 2) {
                 auto it = p->files.find(p->order.front().second);
                 if (it != p->files.end()) { p->bytes -= it->second->data.size(); p->files.erase(it); }
@@ -491,8 +496,11 @@ static void pf_worker(Prefetch* p) {
         WIN32_FIND_DATAW fd;
         HANDLE fh = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (fh == INVALID_HANDLE_VALUE) continue;
+        Prefetch::Listing listing{i, {}};
+        bool listed = true;
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            listing.names.emplace_back((const char16_t*)fd.cFileName);
             std::u16string name = pf_key((const char16_t*)fd.cFileName, wcslen(fd.cFileName));
             bool chart = name == u"notes.mid" || name == u"notes.chart";
             if (!chart && name != u"song.ini") continue;
@@ -509,7 +517,12 @@ static void pf_worker(Prefetch* p) {
             p->files[key] = std::move(f);
             p->order.emplace_back(i, key);
         } while (FindNextFileW(fh, &fd));
+        if (GetLastError() != ERROR_NO_MORE_FILES) listed = false;  // listing cut short: let the game list it
         FindClose(fh);
+        if (listed) {
+            std::lock_guard<std::mutex> lk(p->mu);
+            p->listings[pf_key(folder.data(), folder.size())] = std::move(listing);
+        }
     }
 }
 
@@ -545,6 +558,7 @@ static void pf_start(Il2CppObject* scanner) {
         if (hs[i].hashCode >= 0 && hs[i].value) p->folders.emplace_back(hs[i].value->chars, (size_t)hs[i].value->length);
     if ((int32_t)p->folders.size() != count) { logf("prefetch: walked %zu of %d paths; off", p->folders.size(), count); delete p; return; }
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
+    if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
     p->th = std::thread(pf_worker, p);
     g_pf = p;
     logf("prefetch: started for %zu folders", p->folders.size());
@@ -557,9 +571,9 @@ static void pf_stop() {
     p->cv.notify_all();
     p->th.join();
     t_lastChart.reset();
-    logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu",
+    logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu; folder listings served %llu, listed by the game %llu",
          (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
-         (unsigned long long)p->misses);
+         (unsigned long long)p->misses, (unsigned long long)p->listServed, (unsigned long long)p->listMiss);
     delete p;
 }
 
@@ -594,6 +608,99 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
     p->bytesHits++;
     if (f->chart) t_lastChart = std::move(f);
     return a;
+}
+
+// ---------------------------------------------------------------- folder listings
+// The scan loop calls Directory.EnumerateFiles(folder) for every song folder,
+// and the prefetch thread has already listed that folder (FindFirstFileEx,
+// same OS order). When it has, we hand the game a string[] of the same full
+// paths instead of letting it list the folder again. The first kListChecks
+// served folders are also listed by the game's own code and compared; on any
+// difference this is switched off for good.
+static constexpr uintptr_t RVA_EnumerateFiles = 0x1b213e0;  // IEnumerable<string> (string path, MI*)
+static const uint8_t kEnumerateFilesPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30};
+using EnumFilesFn = Il2CppObject* (*)(Il2CppString*, void*);
+static EnumFilesFn orig_EnumerateFiles;
+static Il2CppString* (*p_string_new_utf16)(const char16_t*, int32_t);
+static void (*p_wbarrier_arr)(void* obj, void** slot, void* value);
+static std::atomic<bool> g_listOff{false};
+static std::atomic<int> g_listChecked{0};
+static constexpr int kListChecks = 200;
+
+static Il2CppArray* make_path_array(Il2CppString* folder, const std::vector<std::u16string>& names) {
+    Il2CppArray* arr = p_array_new(g_stringClass, names.size());
+    if (!arr) return nullptr;
+    char16_t last = folder->length ? folder->chars[folder->length - 1] : 0;
+    bool sep = last == u'\\' || last == u'/';
+    std::u16string full;
+    auto** slots = (void**)((uint8_t*)arr + kArrayData);
+    for (size_t i = 0; i < names.size(); i++) {
+        full.assign(folder->chars, (size_t)folder->length);
+        if (!sep) full += u'\\';
+        full += names[i];
+        Il2CppString* str = p_string_new_utf16(full.data(), (int32_t)full.size());
+        if (!str) return nullptr;
+        p_wbarrier_arr(arr, &slots[i], str);
+    }
+    return arr;
+}
+
+// Runs the game's own EnumerateFiles to the end. Returns false if anything unusual happens.
+static bool game_listing(Il2CppString* folder, std::vector<std::u16string>& out) {
+    try {
+        Il2CppObject* en = orig_EnumerateFiles(folder, nullptr);
+        if (!en) return false;
+        void* ge = il2cpp.class_get_method_from_name(en->klass, "GetEnumerator", 0);
+        if (!ge) return false;
+        Il2CppObject* it = ((Il2CppObject * (*)(Il2CppObject*, void*))*(void**)ge)(en, ge);
+        if (!it) return false;
+        void* mn = il2cpp.class_get_method_from_name(it->klass, "MoveNext", 0);
+        void* gc = il2cpp.class_get_method_from_name(it->klass, "get_Current", 0);
+        void* dp = il2cpp.class_get_method_from_name(it->klass, "Dispose", 0);
+        if (!mn || !gc) return false;
+        while (((bool (*)(Il2CppObject*, void*))*(void**)mn)(it, mn)) {
+            Il2CppString* s = ((Il2CppString * (*)(Il2CppObject*, void*))*(void**)gc)(it, gc);
+            if (!s) return false;
+            out.emplace_back(s->chars, (size_t)s->length);
+        }
+        if (dp) ((void (*)(Il2CppObject*, void*))*(void**)dp)(it, dp);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static Il2CppObject* hk_EnumerateFiles(Il2CppString* path, void* mi) {
+    Prefetch* p = g_pf.load(std::memory_order_acquire);
+    if (!p || !t_inScanLoop || g_listOff || !g_stringClass || !path || path->length <= 0) return orig_EnumerateFiles(path, mi);
+    Prefetch::Listing listing;
+    {
+        std::lock_guard<std::mutex> lk(p->mu);
+        auto it = p->listings.find(pf_key(path->chars, (size_t)path->length));
+        if (it == p->listings.end()) { p->listMiss++; return orig_EnumerateFiles(path, mi); }
+        listing = std::move(it->second);
+        p->listings.erase(it);
+        if (listing.idx > p->consumer) p->consumer = listing.idx;
+    }
+    p->cv.notify_all();
+    Il2CppArray* arr = make_path_array(path, listing.names);
+    if (!arr) return orig_EnumerateFiles(path, mi);
+    if (g_listChecked.load() < kListChecks) {
+        g_listChecked++;
+        std::vector<std::u16string> theirs;
+        bool same = game_listing(path, theirs) && theirs.size() == listing.names.size();
+        auto** slots = (Il2CppString**)((uint8_t*)arr + kArrayData);
+        for (size_t i = 0; same && i < theirs.size(); i++)
+            same = theirs[i].size() == (size_t)slots[i]->length && memcmp(theirs[i].data(), slots[i]->chars, theirs[i].size() * 2) == 0;
+        if (!same) {
+            g_listOff = true;
+            logf("folder listing self-check FAILED (%zu vs %zu files); the game lists folders itself from now on", listing.names.size(), theirs.size());
+            return orig_EnumerateFiles(path, mi);
+        }
+        if (g_listChecked.load() == kListChecks) logf("folder listing self-check passed (%d folders)", kListChecks);
+    }
+    p->listServed++;
+    return (Il2CppObject*)arr;
 }
 
 // ---------------------------------------------------------------- StartsWith<char>
@@ -1344,6 +1451,15 @@ static DWORD WINAPI init_thread(void*) {
         orig_ReadAllText = (ReadTextFn)hook_prologue(nearMem, rat, sizeof kReadAllTextPrologue, (void*)hk_ReadAllText);
         orig_ReadAllBytes = (ReadBytesFn)hook_prologue(nearMem, rab, sizeof kReadAllBytesPrologue, (void*)hk_ReadAllBytes);
         logf("patched file reads for prefetch");
+        uint8_t* ef = (uint8_t*)(g_base + RVA_EnumerateFiles);
+        p_string_new_utf16 = (decltype(p_string_new_utf16))GetProcAddress(ga, "il2cpp_string_new_utf16");
+        p_wbarrier_arr = (decltype(p_wbarrier_arr))GetProcAddress(ga, "il2cpp_gc_wbarrier_set_field");
+        if (p_string_new_utf16 && p_wbarrier_arr && memcmp(ef, kEnumerateFilesPrologue, sizeof kEnumerateFilesPrologue) == 0) {
+            orig_EnumerateFiles = (EnumFilesFn)hook_prologue(nearMem, ef, sizeof kEnumerateFilesPrologue, (void*)hk_EnumerateFiles);
+            logf("patched folder listings");
+        } else {
+            logf("folder listing code is not what FST expects; off");
+        }
     } else {
         logf("file read code is not what FST expects; prefetch off");
     }

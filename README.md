@@ -137,6 +137,12 @@ the scan, in the same order, and the game gets the same bytes from memory instea
 the disk. Each file is handed over once. Anything that wasn't read ahead is read by the game as
 usual, and `song.ini` is still decoded by the game's own code.
 
+**Folder listings.** For each song folder the scan asks Windows for the list of files in it.
+The background thread from the previous step has already listed that folder (it needs the list
+to know what to read), so FST hands the game the same list instead of asking Windows again. For
+the first 200 folders of each scan FST also lets the game list them itself and compares the two;
+if they ever differed, it would stop doing this for the rest of the session.
+
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
 background thread. FST only uses a precomputed result after checking the bytes are identical. The
 first one is also checked against the game's own MD5; if they ever differed, FST would switch back
