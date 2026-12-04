@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.5.1
 
 - **Fixed song previews cutting off after F9 in song select.** At the end of a scan the game
   starts the main menu's music, because a scan normally runs from the main menu. After an F9 scan
