@@ -1335,6 +1335,7 @@ static Il2CppObject* (*p_gchandle_get_target)(uint32_t);
 static void (*p_wbarrier)(Il2CppObject*, void**, void*);
 static uint32_t g_songScanHandle;
 static bool g_refreshPending;  // an F9 scan is running; refresh song select when it ends
+static bool g_holdMenuMusic;   // that F9 scan was started in song select (see hk_MenuMusicPlay)
 static bool g_f9Down;
 
 static bool unity_alive(Il2CppObject* o) { return o && at<void*>(o, kUnityCachedPtr) != nullptr; }
@@ -1513,7 +1514,29 @@ static void try_hotkey_scan() {
     game_SetActive(container, true, nullptr);
     *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
     g_refreshPending = true;
+    g_holdMenuMusic = !online && on_screen(at<Il2CppObject*>(ss, kSsSongSelect));
     logf("F9: song scan started");
+}
+
+// At the end of every scan the game tells the main menu's music player to play
+// (MenuMusic, RVA 0x2ed6b0), because a scan normally runs from Settings on the
+// main menu. After an F9 scan started in song select, that menu music would
+// start behind song select and cut song previews short. So for that one call
+// (the scan has finished, song select is still on screen) we skip it.
+static constexpr uintptr_t RVA_MenuMusicPlay = 0x2ed6b0;  // void (MenuMusic*, MI*)
+static const uint8_t kMenuMusicPlayPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
+using MenuMusicFn = void (*)(Il2CppObject*, void*);
+static MenuMusicFn orig_MenuMusicPlay;
+
+static void hk_MenuMusicPlay(Il2CppObject* self, void* mi) {
+    if (g_holdMenuMusic) {
+        Il2CppObject* ss = find_song_scan();
+        if (ss && !at<uint8_t>(ss, kSsIsScanning)) {
+            g_holdMenuMusic = false;
+            if (on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) { logf("F9: kept menu music off (still in song select)"); return; }
+        }
+    }
+    orig_MenuMusicPlay(self, mi);
 }
 
 // For testing without a keyboard: FST_TEST_F9=<seconds> acts as one F9 press that long after start.
@@ -1545,10 +1568,53 @@ static bool is_scan_menu(Il2CppObject* self) {
 }
 
 // After an F9 scan the game's end-of-scan refresh doesn't rebuild what song
-// select shows; leaving and re-entering song select does (its OnEnable). So
-// when an F9 scan finishes while song select is on screen, we close and
-// reopen it once, from the end of SongSelect.Update (which tail-calls
-// BaseMenu.Update, so none of its own code runs after us that frame).
+// select shows; re-entering song select does, in its OnEnable (RVA 0x2426a0):
+//   if (!SongList.IsCurrent("Available")) {
+//       entry  = SongList.At(menu.SelectedIndex());
+//       SongList.Apply(Filter("Available", entry), "Available", false);
+//       menu.RefreshView();                                     // vtable 0x358
+//       menu.Select(entry is SongEntry ? SongList.IndexOf(entry) : 0, true);  // vtable 0x3c8
+//   }
+// We run exactly that block on the open song select, from the end of its
+// Update. (Closing and reopening the menu instead cut song previews short:
+// it kills the preview coroutine part way through.)
+static constexpr uintptr_t RVA_SongListIsCurrent = 0x2caed0;   // bool (string, MI*)
+static constexpr uintptr_t RVA_MenuSelectedIndex = 0x255900;   // int (BaseMenu*, MI*)
+static constexpr uintptr_t RVA_SongListAt = 0x2c3270;          // object (int, MI*)
+static constexpr uintptr_t RVA_SongListFilter = 0x9a210;       // object (string, object, MI*)
+static constexpr uintptr_t RVA_SongListApply = 0x2c7fb0;       // void (object filter, string, bool, MI*)
+static constexpr uintptr_t RVA_SongListIndexOf = 0x2c63a0;     // int (SongEntry*, MI*)
+static constexpr uintptr_t RVA_StrAvailableSlot = 0x3ccdbf8;   // string literal "Available" (set once OnEnable has run)
+static constexpr uintptr_t RVA_SongEntryTypeInfo = 0x3cea870;
+
+static bool is_instance_of(Il2CppObject* o, void* cls) {  // same check the game's code does
+    if (!o || !cls) return false;
+    uint8_t want = *((uint8_t*)cls + 0x130), have = *((uint8_t*)o->klass + 0x130);
+    if (have < want || want == 0) return false;
+    void** hier = *(void***)((uint8_t*)o->klass + 0xc8);
+    return hier && hier[want - 1] == cls;
+}
+
+static bool rebuild_song_select(Il2CppObject* menu) {
+    auto avail = *(Il2CppString**)(g_base + RVA_StrAvailableSlot);
+    if (!avail || avail->length != 9 || memcmp(avail->chars, u"Available", 18) != 0) return false;
+    if (((bool (*)(Il2CppString*, void*))(g_base + RVA_SongListIsCurrent))(avail, nullptr)) {
+        logf("F9: song list was already current");
+        return true;
+    }
+    int idx = ((int (*)(Il2CppObject*, void*))(g_base + RVA_MenuSelectedIndex))(menu, nullptr);
+    Il2CppObject* entry = ((Il2CppObject * (*)(int, void*))(g_base + RVA_SongListAt))(idx, nullptr);
+    Il2CppObject* filter = ((Il2CppObject * (*)(Il2CppString*, Il2CppObject*, void*))(g_base + RVA_SongListFilter))(avail, entry, nullptr);
+    ((void (*)(Il2CppObject*, Il2CppString*, bool, void*))(g_base + RVA_SongListApply))(filter, avail, false, nullptr);
+    uint8_t* k = (uint8_t*)menu->klass;
+    (*(void (**)(Il2CppObject*, void*))(k + 0x358))(menu, *(void**)(k + 0x360));
+    int sel = 0;
+    if (is_instance_of(entry, *(void**)(g_base + RVA_SongEntryTypeInfo)))
+        sel = ((int (*)(Il2CppObject*, void*))(g_base + RVA_SongListIndexOf))(entry, nullptr);
+    (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, true, *(void**)(k + 0x3d0));
+    return true;
+}
+
 static void refresh_song_select_if_done(Il2CppObject* self) {
     Il2CppObject* ss = find_song_scan();
     if (!ss || at<uint8_t>(ss, kSsIsScanning)) return;  // still scanning
@@ -1557,10 +1623,8 @@ static void refresh_song_select_if_done(Il2CppObject* self) {
     if (!on_screen(songSelect)) { g_refreshPending = false; return; }  // it rebuilds when opened anyway
     if (self != songSelect) return;                                     // wait for song select's own Update
     g_refreshPending = false;
-    Il2CppObject* go = game_GetGameObject(songSelect, nullptr);
-    game_SetActive(go, false, nullptr);
-    game_SetActive(go, true, nullptr);
-    logf("F9: song list refreshed");
+    if (rebuild_song_select(songSelect)) logf("F9: song list refreshed");
+    else logf("F9: couldn't refresh the song list here; it updates next time song select opens");
 }
 
 // ---------------------------------------------------------------- debug: online message log
@@ -1994,6 +2058,11 @@ static DWORD WINAPI init_thread(void*) {
         game_ActiveInHierarchy = (BoolGetFn)(g_base + RVA_GameObjectActiveInHierarchy);
         orig_MenuUpdate = (MenuUpdateFn)hook_prologue(nearMem, gvu, sizeof kMenuUpdatePrologue, (void*)hk_MenuUpdate);
         logf("F9 rescan hotkey ready");
+        uint8_t* mm = (uint8_t*)(g_base + RVA_MenuMusicPlay);
+        if (memcmp(mm, kMenuMusicPlayPrologue, sizeof kMenuMusicPlayPrologue) == 0)
+            orig_MenuMusicPlay = (MenuMusicFn)hook_prologue(nearMem, mm, sizeof kMenuMusicPlayPrologue, (void*)hk_MenuMusicPlay);
+        else
+            logf("menu music code is not what FST expects; menu music may start after an F9 scan in song select");
         static const uint8_t kApplyFrameRatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
         if (memcmp((void*)(g_base + RVA_ApplyFrameRate), kApplyFrameRatePrologue, sizeof kApplyFrameRatePrologue) == 0) {
             game_ApplyFrameRate = (ApplyFrameRateFn)(g_base + RVA_ApplyFrameRate);

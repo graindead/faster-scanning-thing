@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed song previews cutting off after F9 in song select.** At the end of a scan the game
+  starts the main menu's music, because a scan normally runs from the main menu. After an F9 scan
+  in song select, that music started behind song select and cut previews short until you left
+  the menus. FST now skips that one call when you're still in song select.
+- After F9 in song select, the list is rebuilt in place (the same steps song select runs when it
+  opens) instead of closing and reopening song select.
+
 ## v1.5.0
 
 - **Faster rescans.** When a scan starts, FST lists the Songs folder once on several threads and
