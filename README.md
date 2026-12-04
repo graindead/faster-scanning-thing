@@ -10,9 +10,11 @@ their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero f
 
 What it changes:
 
-- Song scans take less time. The song cache the game writes at the end is the same as without FST.
+- Song scans take less time: on a 31,000-chart library, a full scan took 45–47 s instead of 122 s,
+  and a rescan 3–4 s instead of 6. The song cache the game writes is the same as without FST.
 - F9 starts a rescan from the main menu, song select or an online lobby.
-- When you join a server, your song list is sent to it in fewer frames.
+- When you join a server, your song list is sent to it all at once instead of over about 600
+  frames: the server had answered for it in 0.5–1.4 s instead of about 20 s.
 - While the game is in the background, it's capped at 60 fps.
 
 Everything else in the game is left alone.
@@ -38,12 +40,17 @@ time going into overhead rather than the actual work: looking up types through r
 locking lists that are almost always empty, waiting on the disk, and a slow MD5. FST makes those
 steps cheaper. It doesn't change what the scan does or the order it does it in.
 
-On a library of about 31,000 charts on an SSD, full scans one after the other on the same PC:
+On a library of about 31,000 charts on an SSD, full scans (no song cache) one after the other on
+the same PC, the same evening:
 
-| | Scan time |
+| | Full scan |
 |---|---|
-| Without FST | 102 s |
-| With FST | 40–44 s |
+| Without FST | 122 s |
+| FST v1.4.0 | 51 s |
+| FST v1.5.0 | 45–47 s |
+
+Times vary from day to day with whatever else the PC is doing (an earlier run of the same library
+took 102 s without FST), so compare rows within a table rather than across tables.
 
 The resulting `songcache.bin` files were compared byte for byte and matched. How much difference
 it makes for you depends on your library, your CPU and your drive. The reading-ahead part helps
@@ -53,6 +60,19 @@ less on a slow hard drive. The details are under [How it works](#how-it-works).
 
 F9 does the same thing as Settings > Scan Songs > Yes, with the usual scanning screen. If you
 press it in song select, the list refreshes when the scan finishes.
+
+With a song cache already there, a rescan only reads songs that changed, but the game still checks
+every song and walks the whole Songs folder. From pressing F9 to the end of the scan, on the same
+31,000-chart library with nothing changed:
+
+| | F9 rescan |
+|---|---|
+| Without the v1.5.0 changes | 6.2 s |
+| FST v1.5.0, first rescan in a session | 3.9 s |
+| FST v1.5.0, after that | about 2.8 s |
+
+The first rescan of a session is slower because FST compares its folder walk with the game's own
+once. Both give the same song cache.
 
 In an online lobby, F9 rescans and then sends your updated song list to the server the same way
 the game does when you join, so the shared song list updates without rejoining. If the rescan
