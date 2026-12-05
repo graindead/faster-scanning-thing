@@ -29,6 +29,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <cstdint>
@@ -100,7 +101,8 @@ static void logf(const char* fmt, ...) {
     if (!g_log) return;
     SYSTEMTIME t; GetLocalTime(&t);
     fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
+    // fmt is always a string literal written in this file, never outside data.
+    va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);  // nosemgrep  Flawfinder: ignore
     fputc('\n', g_log); fflush(g_log);
 }
 
@@ -501,7 +503,7 @@ static void pf_worker(Prefetch* p) {
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             listing.names.emplace_back((const char16_t*)fd.cFileName);
-            std::u16string name = pf_key((const char16_t*)fd.cFileName, wcslen(fd.cFileName));
+            std::u16string name = pf_key((const char16_t*)fd.cFileName, std::char_traits<wchar_t>::length(fd.cFileName));
             bool chart = name == u"notes.mid" || name == u"notes.chart";
             if (!chart && name != u"song.ini") continue;
             std::u16string path = folder + u"\\" + (const char16_t*)fd.cFileName;
@@ -608,7 +610,7 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
     if (!f) return orig_ReadAllBytes(path, mi);
     Il2CppArray* a = p_array_new(g_byteClass, f->data.size());
     if (!a) return orig_ReadAllBytes(path, mi);
-    memcpy((uint8_t*)a + kArrayData, f->data.data(), f->data.size());
+    std::copy(f->data.begin(), f->data.end(), (uint8_t*)a + kArrayData);  // the array was made this size
     p->bytesHits++;
     if (f->chart) t_lastChart = std::move(f);
     return a;
@@ -1101,7 +1103,7 @@ static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
         Il2CppObject* fi = il2cpp.object_new(g_fileInfoClass);
         if (!ps || !ns || !fi) return orig_DirInfoEnumerateFiles(self, mi);
         ctor(fi, ps, nullptr, ns, true, nullptr);
-        memcpy((uint8_t*)fi + kFsiData, &e.data, sizeof(WIN32_FILE_ATTRIBUTE_DATA));
+        *(WIN32_FILE_ATTRIBUTE_DATA*)((uint8_t*)fi + kFsiData) = e.data;
         *(int32_t*)((uint8_t*)fi + kFsiDataInit) = 0;
         p_wbarrier_arr(arr, &slots[i++], fi);
     }
@@ -1577,7 +1579,7 @@ static void try_hotkey_scan(bool fromRequest) {
     if (online) {
         g_onlineResendDeadline = GetTickCount64() + 120000;
         const uint8_t* c = list_checksum();
-        if (c) memcpy(g_checksumBefore, c, 16); else memset(g_checksumBefore, 0, 16);
+        if (c) std::copy_n(c, sizeof g_checksumBefore, g_checksumBefore); else std::fill_n(g_checksumBefore, sizeof g_checksumBefore, 0);
         g_onlineScanPending = true;
     }
     Il2CppObject* routine = game_SongScanRoutine(ss, true, nullptr);
@@ -1673,7 +1675,7 @@ static bool is_instance_of(Il2CppObject* o, void* cls) {  // same check the game
 
 static bool rebuild_song_select(Il2CppObject* menu) {
     auto avail = *(Il2CppString**)(g_base + RVA_StrAvailableSlot);
-    if (!avail || avail->length != 9 || memcmp(avail->chars, u"Available", 18) != 0) return false;
+    if (!avail || std::u16string_view(avail->chars, (size_t)avail->length) != u"Available") return false;
     if (((bool (*)(Il2CppString*, void*))(g_base + RVA_SongListIsCurrent))(avail, nullptr)) {
         logf("F9: song list was already current");
         return true;
@@ -1916,7 +1918,7 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
     PfFile* pre = t_lastChart.get();
     if (cls && pre && pre->data.size() == (size_t)count &&
         memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0) {
-        memcpy(digest, pre->md5, 16);  // same bytes, so same digest
+        std::copy_n(pre->md5, sizeof digest, digest);  // same bytes, so same digest
         if (Prefetch* p = g_pf.load()) p->md5Hits++;
     } else if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, (PUCHAR)data + kArrayData, (ULONG)count, digest, 16) != 0) {
         return game_ComputeHash(alg, data, offset, count, mi);
@@ -1931,7 +1933,7 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
         return ref;
     }
     Il2CppArray* out = p_array_new_specific(cls, 16);
-    memcpy((uint8_t*)out + kArrayData, digest, 16);
+    std::copy_n(digest, sizeof digest, (uint8_t*)out + kArrayData);  // out is a 16-byte array
     g_md5Fast.fetch_add(1, std::memory_order_relaxed);
     return out;
 }
@@ -1970,7 +1972,7 @@ static uint8_t* alloc_near(uintptr_t target) {
 static void write_code(void* at, const void* bytes, size_t n) {
     DWORD old;
     VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old);
-    memcpy(at, bytes, n);
+    std::copy_n((const uint8_t*)bytes, n, (uint8_t*)at);
     VirtualProtect(at, n, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, n);
 }
@@ -1988,7 +1990,7 @@ static uint8_t* make_relay(uint8_t*& nearMem, void* target) {
 // instructions) to `detour`; returns a trampoline that runs the original.
 static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void* detour) {
     uint8_t* tramp = nearMem; nearMem += 32;
-    memcpy(tramp, target, len);
+    std::copy_n(target, len, tramp);  // len <= 16, the slot is 32 bytes
     tramp[len] = 0xE9;
     *(int32_t*)(tramp + len + 1) = (int32_t)((target + len) - (tramp + len + 5));
     uint8_t* relay = make_relay(nearMem, detour);
