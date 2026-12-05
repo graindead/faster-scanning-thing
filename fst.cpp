@@ -2066,7 +2066,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     if (!allowDup) {
         void* lib = *(void**)(g_base + RVA_LibraryTypeInfo);
         if (lib && at<int32_t>(lib, 0xe0)) {
-            uint8_t ck[16]; memcpy(ck, (uint8_t*)song + kSeChecksum, 16);
+            uint8_t ck[16]; std::copy_n((const uint8_t*)song + kSeChecksum, 16, ck);
             Il2CppObject* other = nullptr;
             if (game_TryGetByChecksum(ck, &other, nullptr) && other &&
                 game_ChecksumEquals((uint8_t*)other + kSeChecksum, (uint8_t*)song + kSeChecksum, nullptr) && other != song) {
