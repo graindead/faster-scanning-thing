@@ -12,8 +12,8 @@ their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero f
 
 What it changes:
 
-- Song scans take less time: on a 31,000-chart library, a full scan took about 27 s with v1.7.0
-  (122 s without FST on an earlier evening), and a rescan 3–4 s instead of 6. The song cache the
+- Song scans take less time: on a 31,000-chart library, a full scan took 25 s with v1.7.0 instead
+  of 136 s without FST, and a rescan 3–4 s instead of 6. The song cache the
   game writes is the same as without FST.
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
@@ -46,13 +46,14 @@ locking lists that are almost always empty, waiting on the disk, and a slow MD5.
 steps cheaper. It doesn't change what the scan does or the order it does it in.
 
 On a library of about 31,000 charts on an SSD, full scans (no song cache) one after the other on
-the same PC, the same evening:
+the same PC, each column on one evening:
 
-| | Full scan |
-|---|---|
-| Without FST | 122 s |
-| FST v1.4.0 | 51 s |
-| FST v1.5.0 | 45–47 s |
+| | Full scan | Full scan, 5 December 2026 |
+|---|---|---|
+| Without FST | 122 s | 136 s |
+| FST v1.4.0 | 51 s | |
+| FST v1.5.0 | 45–47 s | |
+| FST v1.7.0 | | 25 s |
 
 FST v1.7.0 also reads `.mid` charts itself (see [How it works](#how-it-works)). Measured on the
 same library on one evening, as the time from starting the game until the song cache was written:
