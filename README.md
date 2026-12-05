@@ -1,5 +1,7 @@
 # Faster Scanning Thing (FST)
 
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/6e6cb06e01074ae1ba30eb7c46b255bc)](https://app.codacy.com/gh/graindead/faster-scanning-thing/dashboard)
+
 > [!IMPORTANT]
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
