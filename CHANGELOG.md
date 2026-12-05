@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.1
+
+- **Fixed the song count in song select not updating after F9.** Since v1.5.1, F9 in song
+  select rebuilds the list in place instead of reopening song select, and its "Songs" count kept
+  the number from before the scan. FST now updates it the same way song select does when it
+  opens.
+
 ## v1.7.0
 
 - **Faster scans of `.mid` charts.** For each chart, the game builds every note as an object and
