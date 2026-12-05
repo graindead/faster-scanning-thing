@@ -46,7 +46,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.7.1";
+static const char* kVersion = "1.7.2";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -1561,6 +1561,13 @@ static DWORD WINAPI request_thread(void* evt) {
     }
 }
 
+// Where song select was when F9 was pressed there: the game's end-of-scan step
+// (SongSelect 0x244ea0, via the scan coroutine) puts it back at the top, and the
+// scan re-sorts by the "Default Sort Filter" setting (SongList 0x2cb580).
+struct SongSelectPlace { bool valid = false, haveSong = false; int row = 0, sort = -1; uint8_t checksum[16] = {}; };
+static SongSelectPlace g_place;
+static void save_song_select_place(Il2CppObject* menu);
+
 static void try_hotkey_scan(bool fromRequest) {
     Il2CppObject* ss = find_song_scan();
     if (!ss) { refuse(fromRequest, "song scanner not found here", "Clone Hero's song scanner isn't ready yet"); return; }
@@ -1594,6 +1601,8 @@ static void try_hotkey_scan(bool fromRequest) {
     *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
     g_refreshPending = true;
     g_holdMenuMusic = !online && on_screen(at<Il2CppObject*>(ss, kSsSongSelect));
+    if (g_holdMenuMusic) save_song_select_place(at<Il2CppObject*>(ss, kSsSongSelect));
+    else g_place.valid = false;
     g_scanStartedAt = GetTickCount64();
     g_scanSeenRunning = at<uint8_t>(ss, kSsIsScanning) != 0;
     g_scanFromRequest = fromRequest;
@@ -1670,6 +1679,10 @@ static constexpr uintptr_t RVA_SongListIndexOf = 0x2c63a0;     // int (SongEntry
 static constexpr uintptr_t RVA_StrAvailableSlot = 0x3ccdbf8;   // string literal "Available" (set once OnEnable has run)
 static constexpr uintptr_t RVA_SongEntryTypeInfo = 0x3cea870;
 
+static constexpr size_t kMenuScroll = 0x3c;     // BaseMenu: first visible item
+static constexpr size_t kMenuRow = 0x40;        // BaseMenu: selected row on screen
+static constexpr size_t kMenuMaxScroll = 0x44;  // BaseMenu: largest first-visible item
+
 static bool is_instance_of(Il2CppObject* o, void* cls) {  // same check the game's code does
     if (!o || !cls) return false;
     uint8_t want = *((uint8_t*)cls + 0x130), have = *((uint8_t*)o->klass + 0x130);
@@ -1731,24 +1744,88 @@ static bool refresh_song_count_label(Il2CppObject* menu) {
     return true;
 }
 
+static constexpr uintptr_t RVA_SongListSort = 0x2c3df0;        // void (sorter, MI*); stores its index at statics+0x50
+static constexpr uintptr_t RVA_SongListTypeInfo = 0x3cb5ab8;
+static constexpr uintptr_t RVA_SongListTryGet = 0x2c88b0;       // bool (Checksum*, SongEntry** out, MI*)
+static constexpr size_t kSlCurrentSort = 0x50, kSlSorters = 0x68;  // SongList statics
+static constexpr size_t kSongEntryChecksum = 0x38;
+
+static uint8_t* song_list_statics() {
+    void* cls = *(void**)(g_base + RVA_SongListTypeInfo);
+    return cls && at<int32_t>(cls, 0xe0) ? at<uint8_t*>(cls, 0xb8) : nullptr;
+}
+
+static void save_song_select_place(Il2CppObject* menu) {
+    g_place = {};
+    uint8_t* st = song_list_statics();
+    if (!menu || !st) return;
+    g_place.row = at<int32_t>(menu, kMenuRow);
+    g_place.sort = at<int32_t>(st, kSlCurrentSort);
+    int idx = ((int (*)(Il2CppObject*, void*))(g_base + RVA_MenuSelectedIndex))(menu, nullptr);
+    Il2CppObject* entry = ((Il2CppObject * (*)(int, void*))(g_base + RVA_SongListAt))(idx, nullptr);
+    if (is_instance_of(entry, *(void**)(g_base + RVA_SongEntryTypeInfo))) {
+        std::copy_n((const uint8_t*)entry + kSongEntryChecksum, 16, g_place.checksum);
+        g_place.haveSong = true;
+    }
+    g_place.valid = true;
+}
+
+// The song with the saved checksum in the rescanned library, if it's still there.
+static Il2CppObject* saved_song() {
+    if (!g_place.haveSong || !song_list_statics()) return nullptr;
+    Il2CppObject* e = nullptr;
+    auto tryGet = (bool (*)(const void*, Il2CppObject**, void*))(g_base + RVA_SongListTryGet);
+    return tryGet(g_place.checksum, &e, nullptr) ? e : nullptr;
+}
+
+static void restore_sort() {
+    uint8_t* st = song_list_statics();
+    if (!g_place.valid || g_place.sort < 0 || !st || at<int32_t>(st, kSlCurrentSort) == g_place.sort) return;
+    Il2CppObject* sorters = at<Il2CppObject*>(st, kSlSorters);
+    if (!sorters || g_place.sort >= at<int32_t>(sorters, 0x18)) return;
+    Il2CppObject* sorter = at<Il2CppObject*>(sorters, 0x20 + 8 * (size_t)g_place.sort);
+    ((void (*)(Il2CppObject*, void*))(g_base + RVA_SongListSort))(sorter, nullptr);
+    logf("F9: sort put back to the one in use before the scan");
+}
+
 static bool rebuild_song_select(Il2CppObject* menu) {
     auto avail = *(Il2CppString**)(g_base + RVA_StrAvailableSlot);
     if (!avail || std::u16string_view(avail->chars, (size_t)avail->length) != u"Available") return false;
     if (!refresh_song_count_label(menu)) logf("F9: couldn't update the song count; it updates next time song select opens");
-    if (((bool (*)(Il2CppString*, void*))(g_base + RVA_SongListIsCurrent))(avail, nullptr)) {
-        logf("F9: song list was already current");
+    restore_sort();
+    Il2CppObject* saved = saved_song();
+    uint8_t* k = (uint8_t*)menu->klass;
+    Il2CppObject* entry = saved;
+    if (!((bool (*)(Il2CppString*, void*))(g_base + RVA_SongListIsCurrent))(avail, nullptr)) {
+        if (!entry) {
+            int idx = ((int (*)(Il2CppObject*, void*))(g_base + RVA_MenuSelectedIndex))(menu, nullptr);
+            entry = ((Il2CppObject * (*)(int, void*))(g_base + RVA_SongListAt))(idx, nullptr);
+        }
+        Il2CppObject* filter = ((Il2CppObject * (*)(Il2CppString*, Il2CppObject*, void*))(g_base + RVA_SongListFilter))(avail, entry, nullptr);
+        ((void (*)(Il2CppObject*, Il2CppString*, bool, void*))(g_base + RVA_SongListApply))(filter, avail, false, nullptr);
+    }
+    (*(void (**)(Il2CppObject*, void*))(k + 0x358))(menu, *(void**)(k + 0x360));
+    int oldRow = g_place.valid ? g_place.row : -1;
+    g_place.valid = false;
+    int sel = 0;
+    bool isSong = is_instance_of(entry, *(void**)(g_base + RVA_SongEntryTypeInfo));
+    if (isSong) sel = ((int (*)(Il2CppObject*, void*))(g_base + RVA_SongListIndexOf))(entry, nullptr);
+    if (!isSong || sel < 0 || oldRow < 0) {
+        logf("F9: selected song not found after the scan; selection starts from the top");
+        (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, true, *(void**)(k + 0x3d0));
         return true;
     }
-    int idx = ((int (*)(Il2CppObject*, void*))(g_base + RVA_MenuSelectedIndex))(menu, nullptr);
-    Il2CppObject* entry = ((Il2CppObject * (*)(int, void*))(g_base + RVA_SongListAt))(idx, nullptr);
-    Il2CppObject* filter = ((Il2CppObject * (*)(Il2CppString*, Il2CppObject*, void*))(g_base + RVA_SongListFilter))(avail, entry, nullptr);
-    ((void (*)(Il2CppObject*, Il2CppString*, bool, void*))(g_base + RVA_SongListApply))(filter, avail, false, nullptr);
-    uint8_t* k = (uint8_t*)menu->klass;
-    (*(void (**)(Il2CppObject*, void*))(k + 0x358))(menu, *(void**)(k + 0x360));
-    int sel = 0;
-    if (is_instance_of(entry, *(void**)(g_base + RVA_SongEntryTypeInfo)))
-        sel = ((int (*)(Il2CppObject*, void*))(g_base + RVA_SongListIndexOf))(entry, nullptr);
-    (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, true, *(void**)(k + 0x3d0));
+    // Select (BaseMenu slot 41, 0x254e00) puts the selection on row startScrollingTop.
+    // After an F9 scan, keep it on the row it was on instead: same scroll arithmetic,
+    // first visible item = sel - row, clamped to 0..max scroll (+0x44).
+    (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, false, *(void**)(k + 0x3d0));
+    int maxScroll = at<int32_t>(menu, kMenuMaxScroll);
+    int scroll = std::clamp(sel - oldRow, 0, std::max(maxScroll, 0));
+    if (sel - scroll >= 0) {
+        *(int32_t*)((uint8_t*)menu + kMenuScroll) = scroll;
+        *(int32_t*)((uint8_t*)menu + kMenuRow) = sel - scroll;
+    }
+    (*(void (**)(Il2CppObject*, void*))(k + 0x188))(menu, *(void**)(k + 0x190));  // what Select(…, true) runs
     return true;
 }
 

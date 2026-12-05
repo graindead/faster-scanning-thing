@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.2
+
+- **Song select stays where it was after F9.** At the end of a scan the game moves song select's
+  selection back to the top and sorts the list by the "Default Sort Filter" setting. After an F9
+  scan in song select, FST now puts back the sort you had, and keeps the song you had selected on
+  the same row of the screen. If that song is gone (or hidden by a filter), the selection starts
+  from the top as before.
+
 ## v1.7.1
 
 - **Fixed the song count in song select not updating after F9.** Since v1.5.1, F9 in song
