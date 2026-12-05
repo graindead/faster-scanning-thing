@@ -40,7 +40,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.5.1";
+static const char* kVersion = "1.6.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -1486,28 +1486,100 @@ static void sync_report_if_due() {
     g_watchStartedAt = 0;
 }
 
-static void try_hotkey_scan() {
+// ---------------------------------------------------------------- rescan requests from other programs
+// Truss (or anything else in the same Windows session) can ask for a rescan by
+// setting the named event Local\FST.Rescan. A small thread waits on it and marks
+// a request; the next main-menu, song-select or lobby frame picks it up like an
+// F9 press (the game thread never waits on anything). The request doesn't need
+// Clone Hero to be the focused window; every other F9 rule applies. If no menu
+// frame picks it up within 0.6 s (the game is in a song, say), it's refused.
+// FST.status (next to the dll) says how the last rescan went, for that program
+// to read: {"state": "idle|scanning|done|refused", "reason", "seconds", "at",
+// "source": "f9|request", "version"}. Rewritten whole on each change.
+static wchar_t g_statusPath[MAX_PATH];
+static std::mutex g_statusMu;
+static std::atomic<ULONGLONG> g_requestAt{0};   // a request waiting for a menu frame (tick count), 0 if none
+static std::atomic<bool> g_lastSeenOnline{false};  // as of the last menu frame
+static bool g_scanFromRequest;    // the running F9 scan was asked for through the event
+static ULONGLONG g_scanStartedAt;  // an F9 scan is running (tick count), 0 if not
+static bool g_scanSeenRunning;     // and the game's isScanning flag has been seen set for it
+
+static void write_status(const char* state, const char* reason, double seconds, bool fromRequest) {
+    if (!g_statusPath[0]) return;
+    std::string r;
+    for (const char* c = reason ? reason : ""; *c; c++) {
+        if (*c == '"' || *c == '\\') r += '\\';
+        if ((unsigned char)*c >= 0x20) r += *c;
+    }
+    SYSTEMTIME t; GetSystemTime(&t);
+    char buf[512];
+    int n = snprintf(buf, sizeof buf,
+                     "{\"state\": \"%s\", \"reason\": \"%s\", \"seconds\": %.1f, \"at\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03dZ\", "
+                     "\"source\": \"%s\", \"version\": \"%s\"}\n",
+                     state, r.c_str(), seconds, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+                     fromRequest ? "request" : "f9", kVersion);
+    if (n <= 0 || n >= (int)sizeof buf) return;
+    std::lock_guard<std::mutex> lk(g_statusMu);
+    wchar_t tmp[MAX_PATH + 8];
+    swprintf_s(tmp, L"%s.tmp", g_statusPath);
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, buf, (DWORD)n, &wrote, nullptr);
+    CloseHandle(h);
+    if (ok && wrote == (DWORD)n) MoveFileExW(tmp, g_statusPath, MOVEFILE_REPLACE_EXISTING);
+    else DeleteFileW(tmp);
+}
+
+// Logs "F9: <log>" and, for the status file, gives the reason in words for the person asking.
+static void refuse(bool fromRequest, const char* log, const char* reason) {
+    logf("F9%s: %s", fromRequest ? " (requested)" : "", log);
+    write_status("refused", reason, 0, fromRequest);
+}
+
+static DWORD WINAPI request_thread(void* evt) {
+    for (;;) {
+        if (WaitForSingleObject((HANDLE)evt, INFINITE) != WAIT_OBJECT_0) return 0;
+        ULONGLONG t = GetTickCount64();
+        ULONGLONG none = 0;
+        if (!g_requestAt.compare_exchange_strong(none, t)) continue;  // one already waiting
+        logf("rescan requested");
+        Sleep(600);
+        ULONGLONG mine = t;
+        if (g_requestAt.compare_exchange_strong(mine, 0)) {
+            bool online = g_lastSeenOnline.load();
+            refuse(true, online ? "ignored (not on a menu; online, F9 only works in the lobby)" : "ignored (not on a menu)",
+                   online ? "Go to the lobby screen" : "Go to the main menu or song select");
+        }
+    }
+}
+
+static void try_hotkey_scan(bool fromRequest) {
     Il2CppObject* ss = find_song_scan();
-    if (!ss) { logf("F9: song scanner not found here"); return; }
-    if (at<uint8_t>(ss, kSsIsScanning)) { logf("F9: already scanning"); return; }
+    if (!ss) { refuse(fromRequest, "song scanner not found here", "Clone Hero's song scanner isn't ready yet"); return; }
+    if (at<uint8_t>(ss, kSsIsScanning)) { refuse(fromRequest, "already scanning", "A scan is already running"); return; }
     bool online = online_client() != nullptr;
     if (online) {
-        if (!g_onlineF9) { logf("F9: online rescan is turned off (FST_ONLINE_F9=0)"); return; }
+        if (!g_onlineF9) { refuse(fromRequest, "online rescan is turned off (FST_ONLINE_F9=0)", "Online rescan is turned off (FST_ONLINE_F9=0)"); return; }
         Il2CppObject* sync = online_song_sync();
-        if (sync && at<uint8_t>(sync, kSyncSending)) { logf("F9: your song list is still being sent to the server; try again in a moment"); return; }
-        if (on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) { logf("F9: not in online song select, only in the lobby"); return; }
+        if (sync && at<uint8_t>(sync, kSyncSending)) {
+            refuse(fromRequest, "your song list is still being sent to the server; try again in a moment",
+                   "Your song list is still being sent to the server; try again in a moment");
+            return;
+        }
+        if (on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) { refuse(fromRequest, "not in online song select, only in the lobby", "Go to the lobby screen"); return; }
     } else if (!on_screen(at<Il2CppObject*>(ss, kSsMainMenu)) && !on_screen(at<Il2CppObject*>(ss, kSsSongSelect))) {
-        logf("F9: only works on the main menu or song select");
+        refuse(fromRequest, "only works on the main menu or song select", "Go to the main menu or song select");
         return;
     }
+    Il2CppObject* container = at<Il2CppObject*>(ss, kSsContainer);
+    if (!unity_alive(container)) { refuse(fromRequest, "scan screen missing", "Clone Hero's scanning screen isn't available here"); return; }
     if (online) {
         g_onlineResendDeadline = GetTickCount64() + 120000;
         const uint8_t* c = list_checksum();
         if (c) memcpy(g_checksumBefore, c, 16); else memset(g_checksumBefore, 0, 16);
         g_onlineScanPending = true;
     }
-    Il2CppObject* container = at<Il2CppObject*>(ss, kSsContainer);
-    if (!unity_alive(container)) { logf("F9: scan screen missing"); return; }
     Il2CppObject* routine = game_SongScanRoutine(ss, true, nullptr);
     Il2CppObject* co = game_StartCoroutine(ss, routine, nullptr);
     p_wbarrier(ss, (void**)((uint8_t*)ss + kSsCoroutine), co);
@@ -1515,7 +1587,11 @@ static void try_hotkey_scan() {
     *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
     g_refreshPending = true;
     g_holdMenuMusic = !online && on_screen(at<Il2CppObject*>(ss, kSsSongSelect));
-    logf("F9: song scan started");
+    g_scanStartedAt = GetTickCount64();
+    g_scanSeenRunning = at<uint8_t>(ss, kSsIsScanning) != 0;
+    g_scanFromRequest = fromRequest;
+    logf("F9%s: song scan started", fromRequest ? " (requested)" : "");
+    write_status("scanning", "", 0, fromRequest);
 }
 
 // At the end of every scan the game tells the main menu's music player to play
@@ -1780,8 +1856,35 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     if (g_testF9At && now >= g_testF9At) { g_testF9At = 0; g_f9PendingAt = now; logf("F9 (test trigger)"); }
     g_f9Down = down;
     if (g_f9PendingAt) {
-        if (is_scan_menu(self)) { g_f9PendingAt = 0; try_hotkey_scan(); }
-        else if (now - g_f9PendingAt > 250) { g_f9PendingAt = 0; logf(online_client() ? "F9: ignored (online, F9 only works in the lobby)" : "F9: ignored (not on the main menu or song select)"); }
+        if (is_scan_menu(self)) { g_f9PendingAt = 0; try_hotkey_scan(false); }
+        else if (now - g_f9PendingAt > 250) {
+            g_f9PendingAt = 0;
+            bool online = online_client() != nullptr;
+            refuse(false, online ? "ignored (online, F9 only works in the lobby)" : "ignored (not on the main menu or song select)",
+                   online ? "Go to the lobby screen" : "Go to the main menu or song select");
+        }
+    }
+    g_lastSeenOnline.store(online_client() != nullptr, std::memory_order_relaxed);
+    if (ULONGLONG req = g_requestAt.load()) {
+        // Same rules as F9 (minus window focus). The request thread refuses it if no menu frame takes it.
+        if (is_scan_menu(self)) { if (g_requestAt.compare_exchange_strong(req, 0)) try_hotkey_scan(true); }
+        else if (now - req > 250 && g_requestAt.compare_exchange_strong(req, 0)) {
+            bool online = online_client() != nullptr;
+            refuse(true, online ? "ignored (online, F9 only works in the lobby)" : "ignored (not on the main menu or song select)",
+                   online ? "Go to the lobby screen" : "Go to the main menu or song select");
+        }
+    }
+    if (g_scanStartedAt) {
+        Il2CppObject* ss = find_song_scan();
+        bool running = ss && at<uint8_t>(ss, kSsIsScanning);
+        if (running) g_scanSeenRunning = true;
+        // Not finished until the flag has been seen set (or 5 s passed without it)
+        else if (g_scanSeenRunning || now - g_scanStartedAt > 5000) {
+            double secs = (now - g_scanStartedAt) / 1000.0;
+            g_scanStartedAt = 0;
+            logf("F9: scan finished after %.1f s", secs);
+            write_status("done", "", secs, g_scanFromRequest);
+        }
     }
     orig_MenuUpdate(self, mi);
     if (g_refreshPending) refresh_song_select_if_done(self);
@@ -2058,6 +2161,16 @@ static DWORD WINAPI init_thread(void*) {
         game_ActiveInHierarchy = (BoolGetFn)(g_base + RVA_GameObjectActiveInHierarchy);
         orig_MenuUpdate = (MenuUpdateFn)hook_prologue(nearMem, gvu, sizeof kMenuUpdatePrologue, (void*)hk_MenuUpdate);
         logf("F9 rescan hotkey ready");
+        if (HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, L"Local\\FST.Rescan")) {
+            if (GetLastError() == ERROR_ALREADY_EXISTS) logf("another program already made Local\\FST.Rescan (a second Clone Hero with FST?); requests may go to either");
+            if (HANDLE t = CreateThread(nullptr, 0, request_thread, evt, 0, nullptr)) {
+                CloseHandle(t);
+                write_status("idle", "", 0, false);
+                logf("rescan requests ready (Local\\FST.Rescan)");
+            }
+        } else {
+            logf("couldn't create Local\\FST.Rescan (error %lu); rescan requests off", GetLastError());
+        }
         uint8_t* mm = (uint8_t*)(g_base + RVA_MenuMusicPlay);
         if (memcmp(mm, kMenuMusicPlayPrologue, sizeof kMenuMusicPlayPrologue) == 0)
             orig_MenuMusicPlay = (MenuMusicFn)hook_prologue(nearMem, mm, sizeof kMenuMusicPlayPrologue, (void*)hk_MenuMusicPlay);
@@ -2119,6 +2232,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         GetModuleFileNameW(inst, path, MAX_PATH);
         if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
         g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
+        wcscpy_s(g_statusPath, path);
+        if (wchar_t* slash = wcsrchr(g_statusPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_statusPath), L"FST.status");
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);

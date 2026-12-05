@@ -12,7 +12,8 @@ What it changes:
 
 - Song scans take less time: on a 31,000-chart library, a full scan took 45–47 s instead of 122 s,
   and a rescan 3–4 s instead of 6. The song cache the game writes is the same as without FST.
-- F9 starts a rescan from the main menu, song select or an online lobby.
+- F9 starts a rescan from the main menu, song select or an online lobby, and other programs
+  (Truss, for one) can ask for one too.
 - When you join a server, your song list is sent to it all at once instead of over about 600
   frames: the server had answered for it in 0.5–1.4 s instead of about 20 s.
 - While the game is in the background, it's capped at 60 fps.
@@ -26,7 +27,8 @@ Everything else in the game is left alone.
 3. Start Clone Hero.
 
 FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
-took. To uninstall, delete `winhttp.dll` (and `FST.log`).
+took, and `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)). To uninstall,
+delete `winhttp.dll` (and `FST.log` and `FST.status`).
 
 The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
 v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
@@ -87,6 +89,40 @@ F9 is only used when Clone Hero is the focused window and no scan is already run
 
 If your song list is still being sent to the server (right after joining, say), F9 does nothing;
 try again once it's done.
+
+## Rescanning from Truss
+
+Programs on the same PC can ask Clone Hero for a rescan while it's running, so a chart
+downloader can make new charts show up without you pressing F9. Truss has a "Rescan in Clone
+Hero" button on its Library page (it only appears while Clone Hero is running with FST), and an
+optional setting to rescan when a batch of downloads finishes.
+
+A request is handled exactly like F9, with the same rules (main menu or song select offline, the
+lobby screen online, not while a scan is running or your song list is still being sent), except
+that Clone Hero doesn't need to be the focused window. If you're in a song or another menu, the
+request is turned down rather than saved for later, and the program that asked is told why.
+
+For anyone writing such a program:
+
+- **Asking.** FST creates an auto-reset event named `Local\FST.Rescan` when the game starts.
+  `OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\FST.Rescan")` only succeeds while Clone Hero is
+  running with FST; `SetEvent` on it asks for one rescan. It's only visible to programs in your
+  own Windows session, and there's no network port. Close the handle afterwards, or the event
+  outlives the game.
+- **Hearing back.** FST rewrites `FST.status` next to the dll (in Clone Hero's folder) whenever
+  a rescan starts, finishes or is turned down, whether it was asked for or F9 was pressed:
+
+  ```json
+  {"state": "done", "reason": "", "seconds": 3.1, "at": "2026-12-05T05:03:58.260Z", "source": "request", "version": "1.6.0"}
+  ```
+
+  `state` is `idle` (just started), `scanning`, `done` (with `seconds`) or `refused` (with
+  `reason`, a short sentence such as "Go to the main menu or song select" or "A scan is already
+  running"). `at` is UTC, `source` is `request` or `f9`. Read it a few times a second after
+  asking and ignore anything older than your request. The file holds one answer, so a second
+  request while a scan runs replaces `scanning` with its refusal; the scan still ends with `done`.
+
+FST never acts on anything else in the file, and nothing but the event starts a scan.
 
 ## Sending your song list online
 

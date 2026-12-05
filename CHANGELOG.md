@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## v1.6.0
 
+- **Rescans from other programs.** While Clone Hero runs, FST makes a named event,
+  `Local\FST.Rescan`. A program on the same PC (Truss, for one) can set it to ask for a rescan,
+  which FST handles like an F9 press, with the same rules, except that Clone Hero doesn't need to
+  be the focused window. A request that arrives outside the main menu, song select or online
+  lobby screen (in a song, say) is turned down within about half a second.
+- **`FST.status`.** FST writes a small JSON file next to the dll saying how the last rescan went
+  (`scanning`, `done` with its time in seconds, or `refused` with the reason), for F9 presses and
+  requests alike. Nothing else reads it; it's there for the program that asked.
+- `FST.log` notes how long each F9 or requested scan took, and marks requested ones.
 - `FST.log` no longer adds "(guessed name)" after class names that were worked out rather than known
   for certain. Which ones those are is still noted in the source.
 
