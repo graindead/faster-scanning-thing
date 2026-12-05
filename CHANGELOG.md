@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `FST.log` no longer adds "(guessed name)" after class names that were worked out rather than known
+  for certain. Which ones those are is still noted in the source.
+
 ## v1.5.1
 
 - **Fixed song previews cutting off after F9 in song select.** At the end of a scan the game

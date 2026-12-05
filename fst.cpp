@@ -170,7 +170,7 @@ static const ReadableName kReadableNames[] = {
 static std::string readable_class_name(const char* n) {
     if (!n) return "?";
     for (const auto& r : kReadableNames)
-        if (!strcmp(r.obfuscated, n)) return std::string(r.name) + (r.guessed ? " (guessed name)" : "");
+        if (!strcmp(r.obfuscated, n)) return r.name;
     return n;
 }
 
