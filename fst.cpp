@@ -1678,9 +1678,63 @@ static bool is_instance_of(Il2CppObject* o, void* cls) {  // same check the game
     return hier && hier[want - 1] == cls;
 }
 
+// Earlier in the same OnEnable (0x242819-0x242a3d), offline, song select sets
+// its song count label:
+//   label.text = Localizer.Instance.Get("Songs") + ": ";
+//   label.text = label.text + string.Format("{0}", SongList.Count);
+// The online branch ("{0}/{1}" with the server's count) isn't needed: FST never
+// refreshes song select while online.
+static constexpr uintptr_t RVA_LocalizerInstance = 0x133010;   // object (MI*)
+static constexpr uintptr_t RVA_LocalizerGet = 0x132d70;        // string (object, string, MI*)
+static constexpr uintptr_t RVA_StringConcat2 = 0x198b190;      // string (s0, s1, MI*)
+static constexpr uintptr_t RVA_StringFormat1 = 0x198e5f0;      // string (fmt, object, MI*)
+static constexpr uintptr_t RVA_SongListCount = 0x2c76a0;       // int (MI*)
+static constexpr uintptr_t RVA_NetManagerIsOnline = 0x163b60;  // bool (CHNetManager*, MI*), as OnEnable checks it
+static constexpr uintptr_t RVA_IntTypeInfo = 0x3ca9888;
+static constexpr uintptr_t RVA_StrSongsSlot = 0x3cfe2e8;       // "Songs"
+static constexpr uintptr_t RVA_StrColonSpaceSlot = 0x3d1d520;  // ": "
+static constexpr uintptr_t RVA_StrFormat0Slot = 0x3d22440;     // "{0}"
+static constexpr size_t kSongSelectCountLabel = 0x1e8;
+
+static bool literal_is(uintptr_t slot, std::u16string_view want) {
+    auto s = *(Il2CppString**)(g_base + slot);
+    return s && std::u16string_view(s->chars, (size_t)s->length) == want;
+}
+
+static bool refresh_song_count_label(Il2CppObject* menu) {
+    static auto value_box = (Il2CppObject * (*)(void*, void*))GetProcAddress(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_value_box");
+    void* intClass = *(void**)(g_base + RVA_IntTypeInfo);
+    if (!value_box || !intClass || !literal_is(RVA_StrSongsSlot, u"Songs") ||
+        !literal_is(RVA_StrColonSpaceSlot, u": ") || !literal_is(RVA_StrFormat0Slot, u"{0}"))
+        return false;
+    void* netCls = *(void**)(g_base + RVA_NetManagerTypeInfo);
+    void* netStatics = netCls ? at<void*>(netCls, 0xb8) : nullptr;
+    Il2CppObject* net = netStatics ? at<Il2CppObject*>(netStatics, 0) : nullptr;
+    if (!net || ((bool (*)(Il2CppObject*, void*))(g_base + RVA_NetManagerIsOnline))(net, nullptr)) return false;
+    Il2CppObject* label = at<Il2CppObject*>(menu, kSongSelectCountLabel);
+    Il2CppObject* loc = ((Il2CppObject * (*)(void*))(g_base + RVA_LocalizerInstance))(nullptr);
+    if (!label || !loc) return false;
+    auto concat = (Il2CppString * (*)(Il2CppString*, Il2CppString*, void*))(g_base + RVA_StringConcat2);
+    uint8_t* lk = (uint8_t*)label->klass;
+    auto set_text = *(void (**)(Il2CppObject*, Il2CppString*, void*))(lk + 0x558);
+    auto get_text = *(Il2CppString * (**)(Il2CppObject*, void*))(lk + 0x548);
+    Il2CppString* songs = ((Il2CppString * (*)(Il2CppObject*, Il2CppString*, void*))(g_base + RVA_LocalizerGet))(
+        loc, *(Il2CppString**)(g_base + RVA_StrSongsSlot), nullptr);
+    set_text(label, concat(songs, *(Il2CppString**)(g_base + RVA_StrColonSpaceSlot), nullptr), *(void**)(lk + 0x560));
+    Il2CppString* cur = get_text(label, *(void**)(lk + 0x550));
+    int32_t n = ((int32_t (*)(void*))(g_base + RVA_SongListCount))(nullptr);
+    Il2CppObject* boxed = value_box(intClass, &n);
+    Il2CppString* num = ((Il2CppString * (*)(Il2CppString*, Il2CppObject*, void*))(g_base + RVA_StringFormat1))(
+        *(Il2CppString**)(g_base + RVA_StrFormat0Slot), boxed, nullptr);
+    set_text(label, concat(cur, num, nullptr), *(void**)(lk + 0x560));
+    logf("F9: song count updated (%d)", n);
+    return true;
+}
+
 static bool rebuild_song_select(Il2CppObject* menu) {
     auto avail = *(Il2CppString**)(g_base + RVA_StrAvailableSlot);
     if (!avail || std::u16string_view(avail->chars, (size_t)avail->length) != u"Available") return false;
+    if (!refresh_song_count_label(menu)) logf("F9: couldn't update the song count; it updates next time song select opens");
     if (((bool (*)(Il2CppString*, void*))(g_base + RVA_SongListIsCurrent))(avail, nullptr)) {
         logf("F9: song list was already current");
         return true;
