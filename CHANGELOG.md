@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.7.0
+
+- **Faster scans of `.mid` charts.** For each chart, the game builds every note as an object and
+  then keeps only which difficulties each instrument has, whether drums are pro, and whether
+  there are lyrics. FST now reads those straight from `notes.mid`. On a 31,000-chart library
+  (about 9,200 of them `.mid`), the scan loop went from 49 s to 21.5 s, and a full scan from
+  55 s to 27.5 s, with the same `songcache.bin` and `badsongs.txt`. `.chart` files, `.sng` and
+  the built-in songs are still read by the game.
+- MIDI files that are unusual in any way (malformed events, odd layouts, lyrics that aren't
+  clear-cut, or vocals that could trigger the game's "lyrics without matching vocal notes"
+  warning) are still read by the game. On the test library that was about 3% of `.mid` charts.
+- The first 200 `.mid` charts of each scan session are read both ways and compared; any
+  difference switches FST's reading off for the rest of the session. `FST_MIDSCAN=0` turns it
+  off, and `FST_MIDSCAN=check` compares every chart (no speedup).
+- `FST.log` notes how many charts FST read, how many it checked against the game, and how many
+  it left to the game.
+
 ## v1.6.0
 
 - **Rescans from other programs.** While Clone Hero runs, FST makes a named event,
