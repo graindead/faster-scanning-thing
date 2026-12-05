@@ -16,6 +16,11 @@
 //      shared-generic code path.
 //   5. Song cache write: file timestamps are fetched in parallel just before
 //      the game asks for them one by one.
+//   6. Chart step for notes.mid: the few facts the game keeps from a MIDI chart
+//      (difficulties per instrument, pro drums, lyrics) are read straight from
+//      the bytes (midscan.h) instead of building every note object. Unusual
+//      files go to the game; the first charts of each session are checked
+//      against the game's own result.
 // The song cache it produces is byte-for-byte the same as without the mod.
 
 #define NOMINMAX
@@ -1938,14 +1943,157 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
     return out;
 }
 
+// ---------------------------------------------------------------- native .mid chart step
+// The scan's chart step (RVA 0xc6e50, bool (SongScanner*, SongEntry*, MI*)) parses the
+// whole chart into note objects, keeps a few facts, and throws the rest away:
+//   chart = song.LoadChart(true, false, false); if (!chart || !chart.loaded) return false
+//   if (chart.vocalsUnmatched) scanner.list38.Add(folder)            // badsongs warning
+//   song.tracksAvailable = bits per instrument/difficulty with notes (drums: + ProDrums bits)
+//   song.lyrics = chart.lyrics.Count > 0; (a lyric with U+FFFD -> scanner.list30, never for MIDI)
+//   if (song.tracksAvailable == 0) { scanner.list70.Add(folder); return false }
+//   ok = song.isEnc || song.ComputeChecksum(false)
+//   if (!allowDuplicates && Library.TryGetByChecksum(song.checksum, out other) && other.checksum == song.checksum && other != song)
+//       scanner.list68.Add(other.folder + " (" + song.folder + ")")
+//   return ok
+// For a .mid, midscan.h works out the same tracks and lyrics straight from the bytes
+// (checked against the game on a 9,235-song library: no differences). When it gives a
+// clear answer, the step below does the rest itself with the game's own functions.
+// Anything midscan isn't sure about (unusual MIDI, vocals that could raise the
+// warning) runs the game's step. The first kMidCheck eligible charts of each session
+// also run the game's step and compare; any difference turns the native path off.
+// FST_MIDSCAN=0 turns it off; FST_MIDSCAN=check compares every chart (no speedup).
+#include "midscan.h"
+static constexpr uintptr_t RVA_ChartStep = 0xc6e50;
+static const uint8_t kChartStepPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18};
+static constexpr uintptr_t RVA_IsMidiChart = 0x327a20;         // bool (SongEntry*, MI*)
+static constexpr uintptr_t RVA_FileCacheGet = 0x137bd0;        // ValueTuple<byte[],int>* (ret*, string path, MI*)
+static constexpr uintptr_t RVA_ComputeChecksum = 0x3268f0;     // bool (SongEntry*, bool, MI*)
+static constexpr uintptr_t RVA_SettingGet = 0x20d9310;         // bool (Setting*, MI*)
+static constexpr uintptr_t RVA_SettingsTypeInfo = 0x3cb0ab8;   // static +0x1e0: "allow duplicate songs"
+static constexpr uintptr_t RVA_LibraryTypeInfo = 0x3cb5ab8;
+static constexpr uintptr_t RVA_TryGetByChecksum = 0x2c88b0;    // bool (Checksum*, SongEntry** out, MI*)
+static constexpr uintptr_t RVA_ChecksumEquals = 0x20e0930;     // bool (Checksum*, Checksum*, MI*)
+static constexpr uintptr_t RVA_StringConcat4 = 0x198a890;      // string (s0, s1, s2, s3, MI*)
+static constexpr uintptr_t RVA_ListAdd = 0x2c5e830;            // void (List<T>*, T, MI*) shared generic
+static constexpr uintptr_t RVA_ListStringAddMI = 0x3cd1188;    // MethodInfo* slot used by the chart step
+static constexpr uintptr_t RVA_StrOpenParen = 0x3cd5b40;       // " (" literal slot
+static constexpr uintptr_t RVA_StrCloseParen = 0x3cfb1e0;      // ")" literal slot
+static constexpr uintptr_t RVA_ChartStepInit1 = 0x3f23be1;     // the step's metadata-init flags: set once it
+static constexpr uintptr_t RVA_ChartStepInit2 = 0x3f23be2;     // has run (and resolved the slots above)
+static constexpr int kMidCheck = 200;
+// SongEntry fields
+static constexpr size_t kSeTracks = 0x20, kSeFolder = 0x30, kSeChecksum = 0x38, kSeScores = 0x60, kSeLyrics = 0x90,
+                        kSeForcePro = 0x92, kSeForceFive = 0x93, kSeIsEnc = 0xb2, kSeIsSng = 0xb3;
+// SongScanner lists
+static constexpr size_t kScVocalsWarn = 0x38, kScDuplicates = 0x68, kScNoInstruments = 0x70;
+
+using ChartStepFn = bool (*)(Il2CppObject*, Il2CppObject*, void*);
+struct BytesTuple { Il2CppArray* arr; int32_t count; int32_t pad; };
+static ChartStepFn orig_ChartStep;
+static bool (*game_IsMidiChart)(Il2CppObject*, void*);
+static BytesTuple* (*game_FileCacheGet)(BytesTuple*, Il2CppString*, void*);
+static bool (*game_ComputeChecksum)(Il2CppObject*, bool, void*);
+static bool (*game_SettingGet)(Il2CppObject*, void*);
+static bool (*game_TryGetByChecksum)(const void*, Il2CppObject**, void*);
+static bool (*game_ChecksumEquals)(const void*, const void*, void*);
+static Il2CppString* (*game_Concat4)(Il2CppString*, Il2CppString*, Il2CppString*, Il2CppString*, void*);
+static void (*game_ListAdd)(Il2CppObject*, Il2CppObject*, void*);
+static const bool g_midCheckAll = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"FST_MIDSCAN", v, 8) && !_wcsicmp(v, L"check"); }();
+static const bool g_midEnvOff = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"FST_MIDSCAN", v, 4) && v[0] == L'0'; }();
+static std::atomic<bool> g_midOff{false};
+static std::atomic<int> g_midChecked{0};
+static std::atomic<uint64_t> g_midNative{0}, g_midGame{0}, g_midUnsure{0}, g_midDup{0};
+
+static int32_t list_size(Il2CppObject* list) { return list ? at<int32_t>(list, 0x18) : -1; }
+
+// The game's "allow duplicate songs" setting, or -1 if it can't be read safely.
+static int allow_duplicates() {
+    void* k = *(void**)(g_base + RVA_SettingsTypeInfo);
+    if (!k || !at<int32_t>(k, 0xe0)) return -1;
+    void* statics = at<void*>(k, 0xb8);
+    Il2CppObject* s = statics ? at<Il2CppObject*>(statics, 0x1e0) : nullptr;
+    if (!s) return -1;
+    return game_SettingGet(s, nullptr) ? 1 : 0;
+}
+
+static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
+    if (g_midOff.load(std::memory_order_relaxed) || !scanner || !song || at<uint8_t>(song, kSeIsEnc) || at<uint8_t>(song, kSeIsSng) ||
+        !at<Il2CppObject*>(song, kSeScores) || !game_IsMidiChart(song, nullptr))
+        return orig_ChartStep(scanner, song, mi);
+    Il2CppString* path = game_GetChartPath(song, nullptr);
+    if (!path) return orig_ChartStep(scanner, song, mi);
+    BytesTuple bt{};
+    BytesTuple* got = game_FileCacheGet(&bt, path, nullptr);  // the same cached bytes the game's step reads
+    if (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length) return orig_ChartStep(scanner, song, mi);
+    midscan::Result r = midscan::scan((const uint8_t*)got->arr + kArrayData, (size_t)got->count);
+    if (!r.ok || (r.hasVocals && !r.vocalsClean)) { g_midUnsure++; return orig_ChartStep(scanner, song, mi); }
+    uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
+
+    bool ready = *(volatile uint8_t*)(g_base + RVA_ChartStepInit1) && *(volatile uint8_t*)(g_base + RVA_ChartStepInit2);
+    bool check = g_midCheckAll || !ready || g_midChecked.load() < kMidCheck;
+    if (check) {
+        // Run the game's step and compare what it decided with what midscan predicted.
+        int32_t warn0 = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn));
+        bool res = orig_ChartStep(scanner, song, mi);
+        g_midGame++;
+        uint64_t gameTracks = at<uint64_t>(song, kSeTracks);
+        bool gameLyrics = at<uint8_t>(song, kSeLyrics) != 0;
+        bool warned = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn)) != warn0;
+        if (gameTracks != tracks || gameLyrics != r.lyrics || warned || (tracks == 0 && res)) {
+            if (!g_midOff.exchange(true))
+                logf("native .mid step self-check FAILED: game tracks %016llx lyrics %d warned %d, midscan %016llx lyrics %d; the game handles charts itself from now on",
+                     (unsigned long long)gameTracks, gameLyrics, warned, (unsigned long long)tracks, r.lyrics);
+        } else if (++g_midChecked == kMidCheck && !g_midCheckAll) {
+            logf("native .mid step self-check passed (%d charts)", kMidCheck);
+        }
+        return res;
+    }
+
+    // Native step: the same writes the game's step makes, in the same order.
+    *(uint64_t*)((uint8_t*)song + kSeTracks) = tracks;
+    *(uint8_t*)((uint8_t*)song + kSeLyrics) = r.lyrics;
+    void* addMI = *(void**)(g_base + RVA_ListStringAddMI);
+    if (tracks == 0) {
+        Il2CppObject* list = at<Il2CppObject*>(scanner, kScNoInstruments);
+        if (!list) return orig_ChartStep(scanner, song, mi);  // the game would throw here; let it
+        game_ListAdd(list, at<Il2CppObject*>(song, kSeFolder), addMI);
+        g_midNative++;
+        return false;
+    }
+    bool ok = game_ComputeChecksum(song, false, nullptr);
+    int allowDup = allow_duplicates();
+    if (allowDup < 0) { logf("native .mid step: duplicate setting unreadable; off"); g_midOff = true; return ok; }
+    if (!allowDup) {
+        void* lib = *(void**)(g_base + RVA_LibraryTypeInfo);
+        if (lib && at<int32_t>(lib, 0xe0)) {
+            uint8_t ck[16]; memcpy(ck, (uint8_t*)song + kSeChecksum, 16);
+            Il2CppObject* other = nullptr;
+            if (game_TryGetByChecksum(ck, &other, nullptr) && other &&
+                game_ChecksumEquals((uint8_t*)other + kSeChecksum, (uint8_t*)song + kSeChecksum, nullptr) && other != song) {
+                Il2CppObject* list = at<Il2CppObject*>(scanner, kScDuplicates);
+                Il2CppString* s = game_Concat4(at<Il2CppString*>(other, kSeFolder), *(Il2CppString**)(g_base + RVA_StrOpenParen),
+                                               at<Il2CppString*>(song, kSeFolder), *(Il2CppString**)(g_base + RVA_StrCloseParen), nullptr);
+                if (list && s) { game_ListAdd(list, (Il2CppObject*)s, addMI); g_midDup++; }
+            }
+        }
+    }
+    g_midNative++;
+    return ok;
+}
+
 // ---------------------------------------------------------------- scan timing (log only)
 static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     uint64_t f0 = g_fast, s0 = g_slow, p0 = g_poolNonEmpty, m0 = g_md5Fast, g0 = g_getFast, o0 = g_getOrig;
     ULONGLONG t0 = GetTickCount64();
     struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
     uint64_t sl0 = g_snapListHits;
+    uint64_t mn0 = g_midNative, mg0 = g_midGame, mu0 = g_midUnsure, md0 = g_midDup;
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
+    if (orig_ChartStep)
+        logf("native .mid step: %llu charts native (%llu duplicates reported), %llu run by the game for the self-check, %llu left to the game (unusual file or vocals)%s",
+             (unsigned long long)(g_midNative - mn0), (unsigned long long)(g_midDup - md0), (unsigned long long)(g_midGame - mg0), (unsigned long long)(g_midUnsure - mu0),
+             g_midOff ? "; native path is OFF" : "");
     logf("full scan loop: %.1f s, pooled objects made fast %llu, via Activator %llu, non-empty pool lookups %llu, native MD5 %llu",
          (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
          (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));
@@ -2145,6 +2293,24 @@ static DWORD WINAPI init_thread(void*) {
         logf("patched song cache write");
     } else {
         logf("song cache write code is not what FST expects; off");
+    }
+
+    uint8_t* cs = (uint8_t*)(g_base + RVA_ChartStep);
+    if (g_midEnvOff) {
+        logf("native .mid step off (FST_MIDSCAN=0)");
+    } else if (game_GetChartPath && memcmp(cs, kChartStepPrologue, sizeof kChartStepPrologue) == 0) {
+        game_IsMidiChart = (decltype(game_IsMidiChart))(g_base + RVA_IsMidiChart);
+        game_FileCacheGet = (decltype(game_FileCacheGet))(g_base + RVA_FileCacheGet);
+        game_ComputeChecksum = (decltype(game_ComputeChecksum))(g_base + RVA_ComputeChecksum);
+        game_SettingGet = (decltype(game_SettingGet))(g_base + RVA_SettingGet);
+        game_TryGetByChecksum = (decltype(game_TryGetByChecksum))(g_base + RVA_TryGetByChecksum);
+        game_ChecksumEquals = (decltype(game_ChecksumEquals))(g_base + RVA_ChecksumEquals);
+        game_Concat4 = (decltype(game_Concat4))(g_base + RVA_StringConcat4);
+        game_ListAdd = (decltype(game_ListAdd))(g_base + RVA_ListAdd);
+        orig_ChartStep = (ChartStepFn)hook_prologue(nearMem, cs, sizeof kChartStepPrologue, (void*)hk_ChartStep);
+        logf("patched chart step (native .mid presence scan%s)", g_midCheckAll ? ", comparing every chart with the game" : "");
+    } else {
+        logf("chart step code is not what FST expects; native .mid step off");
     }
 
     uint8_t* gvu = (uint8_t*)(g_base + RVA_BaseMenuUpdate);
