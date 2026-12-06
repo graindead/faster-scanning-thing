@@ -30,8 +30,9 @@ Everything else in the game is left alone.
 3. Start Clone Hero.
 
 FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
-took, and `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)). To uninstall,
-delete `winhttp.dll` (and `FST.log` and `FST.status`).
+took, `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)) and `FST.midcheck`
+(see [How it works](#how-it-works)). To uninstall, delete `winhttp.dll` (and `FST.log`,
+`FST.status` and `FST.midcheck`).
 
 The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
 v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
@@ -234,8 +235,10 @@ with hundreds of test charts and then checked against the game's own results for
 chart in a 31,000-chart library, with no differences. Anything unusual goes to the game's code: a
 malformed or oddly laid-out file, lyrics on the edge of a vocal phrase, or a vocal track that
 could make the game list the song under "lyrics without matching vocal notes" in `badsongs.txt`.
-The first 200 `.mid` charts of each session are read both ways and compared, and any difference
-switches this off until the game restarts.
+The first 200 `.mid` charts are read both ways and compared, and any difference switches this
+off until the game restarts. FST remembers in `FST.midcheck` how many have matched, so the check
+carries over between sessions and small F9 rescans don't redo it; after that, one `.mid` chart in
+64 is still compared. A difference also resets the count, and a new FST version starts it over.
 
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
 background thread. FST only uses a precomputed result after checking the bytes are identical. The

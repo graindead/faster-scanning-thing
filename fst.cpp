@@ -46,7 +46,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.7.2";
+static const char* kVersion = "1.7.3";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -2135,6 +2135,34 @@ static std::atomic<bool> g_midOff{false};
 static std::atomic<int> g_midChecked{0};
 static std::atomic<uint64_t> g_midNative{0}, g_midGame{0}, g_midUnsure{0}, g_midDup{0};
 
+// The self-check's progress is kept in FST.midcheck next to the dll, so it carries over
+// between game sessions: once kMidCheck charts have matched with this FST version, later
+// sessions (and small F9 rescans) skip straight to the native path. After that, one
+// chart in kMidSpotCheck is still compared. A failure resets the count to 0.
+static constexpr int kMidSpotCheck = 64;
+static wchar_t g_midCheckPath[MAX_PATH];
+static std::atomic<int> g_midSaved{-1};      // count last written to FST.midcheck
+static std::atomic<uint64_t> g_midSeen{0};   // charts that reached the native-or-check decision
+
+static void mid_check_save(int n) {
+    if (!g_midCheckPath[0] || g_midCheckAll || g_midSaved.exchange(n) == n) return;
+    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d\n", kVersion, n); fclose(f); }
+}
+
+static void mid_check_load() {
+    if (!g_midCheckPath[0] || g_midCheckAll) return;
+    FILE* f = _wfopen(g_midCheckPath, L"r");
+    if (!f) return;
+    char ver[32] = {}; int n = 0;
+    bool ok = fscanf(f, "FST %31s .mid self-check %d", ver, &n) == 2 && !strcmp(ver, kVersion) && n >= 0;
+    fclose(f);
+    if (!ok) return;
+    n = std::min(n, kMidCheck);
+    g_midChecked = n; g_midSaved = n;
+    if (n == kMidCheck) logf("native .mid step: self-check already passed with this version (FST.midcheck); spot-checking 1 chart in %d", kMidSpotCheck);
+    else if (n) logf("native .mid step: %d of %d self-check charts already matched (FST.midcheck)", n, kMidCheck);
+}
+
 static int32_t list_size(Il2CppObject* list) { return list ? at<int32_t>(list, 0x18) : -1; }
 
 // The game's "allow duplicate songs" setting, or -1 if it can't be read safely.
@@ -2161,7 +2189,8 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
 
     bool ready = *(volatile uint8_t*)(g_base + RVA_ChartStepInit1) && *(volatile uint8_t*)(g_base + RVA_ChartStepInit2);
-    bool check = g_midCheckAll || !ready || g_midChecked.load() < kMidCheck;
+    bool passed = g_midChecked.load() >= kMidCheck;
+    bool check = g_midCheckAll || !ready || !passed || g_midSeen++ % kMidSpotCheck == kMidSpotCheck - 1;
     if (check) {
         // Run the game's step and compare what it decided with what midscan predicted.
         int32_t warn0 = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn));
@@ -2171,10 +2200,12 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         bool gameLyrics = at<uint8_t>(song, kSeLyrics) != 0;
         bool warned = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn)) != warn0;
         if (gameTracks != tracks || gameLyrics != r.lyrics || warned || (tracks == 0 && res)) {
-            if (!g_midOff.exchange(true))
+            if (!g_midOff.exchange(true)) {
+                g_midChecked = 0; mid_check_save(0);
                 logf("native .mid step self-check FAILED: game tracks %016llx lyrics %d warned %d, midscan %016llx lyrics %d; the game handles charts itself from now on",
                      (unsigned long long)gameTracks, gameLyrics, warned, (unsigned long long)tracks, r.lyrics);
-        } else if (++g_midChecked == kMidCheck && !g_midCheckAll) {
+            }
+        } else if (!passed && ++g_midChecked == kMidCheck && !g_midCheckAll) {
             logf("native .mid step self-check passed (%d charts)", kMidCheck);
         }
         return res;
@@ -2221,6 +2252,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     uint64_t mn0 = g_midNative, mg0 = g_midGame, mu0 = g_midUnsure, md0 = g_midDup;
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
+    if (orig_ChartStep && !g_midOff) mid_check_save(std::min(g_midChecked.load(), kMidCheck));
     if (orig_ChartStep)
         logf("native .mid step: %llu charts native (%llu duplicates reported), %llu run by the game for the self-check, %llu left to the game (unusual file or vocals)%s",
              (unsigned long long)(g_midNative - mn0), (unsigned long long)(g_midDup - md0), (unsigned long long)(g_midGame - mg0), (unsigned long long)(g_midUnsure - mu0),
@@ -2440,6 +2472,7 @@ static DWORD WINAPI init_thread(void*) {
         game_ListAdd = (decltype(game_ListAdd))(g_base + RVA_ListAdd);
         orig_ChartStep = (ChartStepFn)hook_prologue(nearMem, cs, sizeof kChartStepPrologue, (void*)hk_ChartStep);
         logf("patched chart step (native .mid presence scan%s)", g_midCheckAll ? ", comparing every chart with the game" : "");
+        mid_check_load();
     } else {
         logf("chart step code is not what FST expects; native .mid step off");
     }
@@ -2533,6 +2566,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
         wcscpy_s(g_statusPath, path);
         if (wchar_t* slash = wcsrchr(g_statusPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_statusPath), L"FST.status");
+        wcscpy_s(g_midCheckPath, g_statusPath);
+        if (wchar_t* slash = wcsrchr(g_midCheckPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_midCheckPath), L"FST.midcheck");
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);

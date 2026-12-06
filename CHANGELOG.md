@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.7.3
+
+- **F9 rescans no longer read new `.mid` charts twice.** FST compared its own reading of the
+  first 200 `.mid` charts of every game session with the game's, so a rescan that only had a few
+  new charts read every one of them both ways and was a little slower than without FST's reader.
+  FST now keeps that count in `FST.midcheck` next to the dll, so once 200 charts have matched
+  with this version, later sessions skip straight to FST's reader. One `.mid` chart in 64 is
+  still compared, and any difference resets the count and switches FST's reader off until the
+  game restarts.
+
 ## v1.7.2
 
 - **Song select stays where it was after F9.** At the end of a scan the game moves song select's
