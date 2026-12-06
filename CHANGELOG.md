@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.7.5
+
+- **Full scans about 10 s faster.** FST used to read song files ahead of the scan on one
+  background thread. Now that the chart readers made the scan itself faster, that thread fell
+  behind, and the scan read about 22,000 files and computed their MD5s itself. FST now reads ahead
+  on several threads, and also runs its `.mid` / `.chart` readers there, so the scan just picks up
+  the answer (only after checking the bytes are identical). On a 31,000-chart library, the scan loop
+  went from 20.8 s to 10–11 s and a full scan from 26.5 s to 16–17 s, with the same
+  `songcache.bin` and `badsongs.txt`.
+- The folder walk's self-check (the first scan of each session walked the Songs folders the
+  game's way too, to compare) is now kept in `FST.midcheck` like the chart self-checks, so it runs
+  once per FST version instead of once per session. That saves about 1.3 s on the first scan.
+
 ## v1.7.4
 
 - **Faster scans of `.chart` charts.** Like `.mid` charts since v1.7.0, FST now reads which

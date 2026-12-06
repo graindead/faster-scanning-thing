@@ -12,9 +12,8 @@ their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero f
 
 What it changes:
 
-- Song scans take less time: on a 31,000-chart library, a full scan took 25 s with v1.7.0 instead
-  of 136 s without FST, v1.7.4 takes about another 8 s off that, and a rescan takes 3–4 s instead
-  of 6. The song cache the
+- Song scans take less time: on a 31,000-chart library, a full scan takes about 16 s with v1.7.5
+  (25 s with v1.7.0, 136 s without FST), and a rescan 3–4 s instead of 6. The song cache the
   game writes is the same as without FST.
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
@@ -76,6 +75,15 @@ FST v1.7.4 reads `.chart` charts the same way. Measured on the same library on a
 | FST v1.7.4 | 25.3 s | 18.8–19.6 s |
 
 About 22,500 of the 31,000 charts were `.chart`.
+
+FST v1.7.5 reads ahead on several threads (see [How it works](#how-it-works)). Same library, same
+evening, with the self-checks already passed:
+
+| | Full scan | Scan loop only |
+|---|---|---|
+| FST v1.7.4 | 26.5 s | 20.8 s |
+| FST v1.7.5 | 15.9–16.9 s | 10.2–11.3 s |
+| Without FST's chart readers (`FST_MIDSCAN=0`, `FST_CHARTSCAN=0`) | 52.4 s | |
 
 Times vary from day to day with whatever else the PC is doing (an earlier run of the same library
 took 102 s without FST), so compare rows within a table rather than across tables.
@@ -217,13 +225,15 @@ one to reuse, then another thread's list. During a scan those lists are nearly a
 only the owning thread adds to its list, so FST checks the count first and skips the lock when
 it's empty. When there is something to reuse, the game's own code handles it.
 
-**Reading files ahead.** A background thread reads `song.ini` and chart files a little ahead of
-the scan, in the same order, and the game gets the same bytes from memory instead of waiting on
-the disk. Each file is handed over once. Anything that wasn't read ahead is read by the game as
+**Reading files ahead.** Several background threads read `song.ini` and chart files a little ahead
+of the scan, in the same order, and the game gets the same bytes from memory instead of waiting on
+the disk. They also compute each chart's MD5 and run FST's chart readers (below) on it, so the
+scan only has to pick up the answer, after checking the bytes are identical. Each file is handed
+over once. Anything that wasn't read ahead is read by the game as
 usual, and `song.ini` is still decoded by the game's own code.
 
 **Folder listings.** For each song folder the scan asks Windows for the list of files in it.
-The background thread from the previous step has already listed that folder (it needs the list
+The background threads from the previous step have already listed that folder (it needs the list
 to know what to read), so FST hands the game the same list instead of asking Windows again. For
 the first 200 folders of each scan FST also lets the game list them itself and compares the two;
 if they ever differed, it would stop doing this for the rest of the session.
@@ -256,7 +266,7 @@ rescans don't redo it; after that, one chart in 64 is still compared. A differen
 the count, and a new FST version starts it over.
 
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
-background thread. FST only uses a precomputed result after checking the bytes are identical. The
+background threads. FST only uses a precomputed result after checking the bytes are identical. The
 first one is also checked against the game's own MD5; if they ever differed, FST would switch back
 to the game's.
 

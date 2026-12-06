@@ -45,8 +45,10 @@
 #include <mutex>
 #include <unordered_map>
 #include "forwards.h"
+#include "midscan.h"
+#include "chartscan.h"
 
-static const char* kVersion = "1.7.4";
+static const char* kVersion = "1.7.5";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -384,9 +386,11 @@ static bool hk_TrySteal(Il2CppObject* self, Il2CppObject** out, void* mi) {
 //   song.ini   via ReadAllText  (RVA 0x54f80: open, read all, detect BOM, Encoding.GetString)
 //   the chart  via ReadAllBytes (RVA 0x56820: open, read all)
 // and later MD5s the chart bytes (taken from its FileCache).
-// A background thread walks the scanner's folder set in the same order the
-// game does, a bounded distance ahead, and reads song.ini / notes.mid /
-// notes.chart into memory (MD5ing charts). When the game asks for one of
+// Background threads walk the scanner's folder set in the same order the
+// game does, a bounded distance ahead, and read song.ini / notes.mid /
+// notes.chart into memory (MD5ing charts and running midscan/chartscan on
+// them; the chart step only uses that answer for the exact bytes it was
+// given, compared with memcmp). When the game asks for one of
 // those exact paths, it gets the same bytes without touching the disk;
 // ReadAllText still decodes them with the game's own BOM detection and
 // Encoding.GetString. Each prefetched file is handed out once; any second
@@ -426,8 +430,11 @@ static void* g_stringClass;
 struct PfFile {
     int idx = 0;
     bool chart = false;
+    bool mid = false;       // notes.mid (else notes.chart)
+    bool scanned = false;   // scan holds midscan/chartscan's answer for data
     std::vector<uint8_t> data;
     uint8_t md5[16];
+    midscan::Result scan;
 };
 struct Prefetch {
     std::vector<std::u16string> folders;
@@ -436,18 +443,21 @@ struct Prefetch {
     std::unordered_map<std::u16string, std::unique_ptr<PfFile>> files;
     struct Listing { int idx; std::vector<std::u16string> names; };
     std::unordered_map<std::u16string, Listing> listings;  // folder -> its files, in the OS's order
-    std::deque<std::pair<int, std::u16string>> order;
     size_t bytes = 0;
     int consumer = -1;   // highest folder index the game has asked about
+    int takes = 0;
     bool stop = false;
-    std::thread th;
+    std::atomic<int> next{0};          // next folder index a worker takes
+    std::vector<std::thread> ths;
     std::atomic<uint64_t> textHits{0}, bytesHits{0}, md5Hits{0}, misses{0}, listServed{0}, listMiss{0};
 };
 static std::atomic<Prefetch*> g_pf{nullptr};
 static thread_local bool t_inScanLoop = false;
 static thread_local std::unique_ptr<PfFile> t_lastChart;  // chart last served to ReadAllBytes (for the MD5 compare)
-static constexpr int kAheadFolders = 64;
-static constexpr size_t kMaxBytes = 256u << 20;
+// Several workers read ahead of the scan (each takes the next folder), so the scan
+// thread finds song.ini, the chart, its MD5 and the chart reader's answer ready.
+static constexpr int kAheadFolders = 384;
+static constexpr size_t kMaxBytes = 512u << 20;
 
 static std::u16string pf_key(const char16_t* s, size_t n) {
     std::u16string k(s, n);
@@ -484,18 +494,13 @@ static bool ends_with_i(const std::u16string& s, const char16_t* suf) {
 }
 
 static void pf_worker(Prefetch* p) {
-    for (int i = 0; i < (int)p->folders.size(); i++) {
+    for (;;) {
+        int i = p->next.fetch_add(1);
+        if (i >= (int)p->folders.size()) return;
         {
             std::unique_lock<std::mutex> lk(p->mu);
             p->cv.wait(lk, [&] { return p->stop || (i <= p->consumer + kAheadFolders && p->bytes < kMaxBytes); });
             if (p->stop) return;
-            for (auto it = p->listings.begin(); it != p->listings.end();)
-                it = it->second.idx < p->consumer - 2 ? p->listings.erase(it) : std::next(it);
-            while (!p->order.empty() && p->order.front().first < p->consumer - 2) {
-                auto it = p->files.find(p->order.front().second);
-                if (it != p->files.end()) { p->bytes -= it->second->data.size(); p->files.erase(it); }
-                p->order.pop_front();
-            }
         }
         const std::u16string& folder = p->folders[i];
         if (ends_with_i(folder, u".sng") || ends_with_i(folder, u".srb")) continue;
@@ -513,16 +518,19 @@ static void pf_worker(Prefetch* p) {
             if (!chart && name != u"song.ini") continue;
             std::u16string path = folder + u"\\" + (const char16_t*)fd.cFileName;
             auto f = std::make_unique<PfFile>();
-            f->idx = i; f->chart = chart;
+            f->idx = i; f->chart = chart; f->mid = name == u"notes.mid";
             if (!read_whole(path, f->data)) continue;
             if (chart && BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, f->data.data(), (ULONG)f->data.size(), f->md5, 16) != 0) continue;
+            if (chart) {
+                f->scan = f->mid ? midscan::scan(f->data.data(), f->data.size()) : chartscan::scan(f->data.data(), f->data.size());
+                f->scanned = true;
+            }
             std::u16string key = pf_key(path.data(), path.size());
             std::lock_guard<std::mutex> lk(p->mu);
             p->bytes += f->data.size();
             auto old = p->files.find(key);
             if (old != p->files.end()) { p->bytes -= old->second->data.size(); }
             p->files[key] = std::move(f);
-            p->order.emplace_back(i, key);
         } while (FindNextFileW(fh, &fd));
         if (GetLastError() != ERROR_NO_MORE_FILES) listed = false;  // listing cut short: let the game list it
         FindClose(fh);
@@ -546,6 +554,14 @@ static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
         p->files.erase(it);
         p->bytes -= f->data.size();
         if (f->idx > p->consumer) p->consumer = f->idx;
+        if (++p->takes % 64 == 0) {  // drop what the scan has passed (folders it never asked for)
+            for (auto it = p->listings.begin(); it != p->listings.end();)
+                it = it->second.idx < p->consumer - 2 ? p->listings.erase(it) : std::next(it);
+            for (auto it = p->files.begin(); it != p->files.end();) {
+                if (it->second->idx < p->consumer - 2) { p->bytes -= it->second->data.size(); it = p->files.erase(it); }
+                else ++it;
+            }
+        }
     }
     p->cv.notify_all();
     return f;
@@ -566,9 +582,10 @@ static void pf_start(Il2CppObject* scanner) {
     if ((int32_t)p->folders.size() != count) { logf("prefetch: walked %zu of %d paths; off", p->folders.size(), count); delete p; return; }
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
-    p->th = std::thread(pf_worker, p);
+    unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
+    for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
     g_pf = p;
-    logf("prefetch: started for %zu folders", p->folders.size());
+    logf("prefetch: started for %zu folders on %u threads", p->folders.size(), n);
 }
 
 static void pf_stop() {
@@ -576,7 +593,7 @@ static void pf_stop() {
     if (!p) return;
     { std::lock_guard<std::mutex> lk(p->mu); p->stop = true; }
     p->cv.notify_all();
-    p->th.join();
+    for (auto& t : p->ths) t.join();
     t_lastChart.reset();
     logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu; folder listings served %llu, listed by the game %llu",
          (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
@@ -664,6 +681,8 @@ static std::atomic<bool> g_snapDirOff{false};
 static const bool g_snapEnabled = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"FST_SNAPSHOT", v, 4) && v[0] == L'0'); }();
 static std::atomic<uint64_t> g_dirListHits{0};
 static std::atomic<bool> g_snapWalkVerified{false};
+static std::atomic<int> g_walkPassed{0};  // folder walk checked against the game's (this session or saved in FST.midcheck)
+static void mid_check_save();
 static std::atomic<uint64_t> g_snapAttrHits{0}, g_snapListHits{0};
 static constexpr int kSnapAttrChecks = 300;
 
@@ -1013,6 +1032,7 @@ static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* patter
     static std::vector<std::u16string> verified;
     bool known;
     { std::lock_guard<std::mutex> lk(verifiedMu); known = std::find(verified.begin(), verified.end(), rootKey) != verified.end(); }
+    if (!known && g_walkPassed && !out.empty()) known = true;  // passed before with this FST version
     if (!known) {
         std::vector<std::u16string> theirs;
         bool ok = false;
@@ -1021,11 +1041,13 @@ static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* patter
             size_t i = 0;
             while (i < theirs.size() && i < out.size() && theirs[i] == out[i]) i++;
             g_snapWalkOff = true;
+            g_walkPassed = 0; mid_check_save();
             logf("folder walk self-check FAILED (%zu vs %zu files, first difference at %zu); the game walks the folders itself from now on",
                  out.size(), theirs.size(), i);
             return orig_EnumerateFiles3(path, pattern, opts, mi);
         }
         if (!out.empty()) { std::lock_guard<std::mutex> lk(verifiedMu); verified.push_back(rootKey); }
+        if (!out.empty()) { g_walkPassed = 1; mid_check_save(); }
         logf("folder walk self-check passed (%zu files)", out.size());
     }
     Il2CppArray* arr = make_string_array(out);
@@ -2100,8 +2122,6 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
 // warning) runs the game's step. The first kMidCheck eligible charts of each session
 // also run the game's step and compare; any difference turns the native path off.
 // FST_MIDSCAN=0 turns it off; FST_MIDSCAN=check compares every chart (no speedup).
-#include "midscan.h"
-#include "chartscan.h"
 static constexpr uintptr_t RVA_ChartStep = 0xc6e50;
 static const uint8_t kChartStepPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18};
 static constexpr uintptr_t RVA_IsMidiChart = 0x327a20;         // bool (SongEntry*, MI*)
@@ -2144,7 +2164,7 @@ struct NativeStep {
     bool checkAll, envOff;
     std::atomic<bool> off{false};
     std::atomic<int> checked{0}, saved{-1};
-    std::atomic<uint64_t> seen{0}, native{0}, game{0}, unsure{0}, dup{0}, warned{0};
+    std::atomic<uint64_t> seen{0}, native{0}, game{0}, unsure{0}, dup{0}, warned{0}, pre{0};
     NativeStep(const char* n, const wchar_t* var) : name(n) {
         wchar_t v[8] = {};
         bool set = GetEnvironmentVariableW(var, v, 8) != 0;
@@ -2162,23 +2182,29 @@ static constexpr int kMidSpotCheck = 64;
 static wchar_t g_midCheckPath[MAX_PATH];
 static std::mutex g_midCheckMu;
 
+// The folder walk's self-check (see hk_EnumerateFiles3) is kept there too: 1 once a
+// walk of the Songs folders has matched the game's own walk with this FST version.
+static std::atomic<int> g_walkSaved{-1};
+
 static void mid_check_save() {
     if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
     std::lock_guard<std::mutex> lk(g_midCheckMu);
-    int m = std::min(g_mid.checked.load(), kMidCheck), c = std::min(g_chart.checked.load(), kMidCheck);
-    bool sameM = g_mid.saved.exchange(m) == m, sameC = g_chart.saved.exchange(c) == c;
-    if (sameM && sameC) return;
-    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d .chart self-check %d\n", kVersion, m, c); fclose(f); }
+    int m = std::min(g_mid.checked.load(), kMidCheck), c = std::min(g_chart.checked.load(), kMidCheck), w = g_walkPassed.load();
+    bool sameM = g_mid.saved.exchange(m) == m, sameC = g_chart.saved.exchange(c) == c, sameW = g_walkSaved.exchange(w) == w;
+    if (sameM && sameC && sameW) return;
+    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d .chart self-check %d folder walk %d\n", kVersion, m, c, w); fclose(f); }
 }
 
 static void mid_check_load() {
     if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
     FILE* f = _wfopen(g_midCheckPath, L"r");
     if (!f) return;
-    char ver[32] = {}; int m = 0, c = 0;
-    bool ok = fscanf(f, "FST %31s .mid self-check %d .chart self-check %d", ver, &m, &c) == 3 && !strcmp(ver, kVersion) && m >= 0 && c >= 0;
+    char ver[32] = {}; int m = 0, c = 0, w = 0;
+    bool ok = fscanf(f, "FST %31s .mid self-check %d .chart self-check %d folder walk %d", ver, &m, &c, &w) >= 3 && !strcmp(ver, kVersion) && m >= 0 && c >= 0;
     fclose(f);
     if (!ok) return;
+    g_walkPassed = w == 1; g_walkSaved = w == 1;
+    if (w == 1) logf("folder walk: self-check already passed with this version (FST.midcheck)");
     for (auto* k : {&g_mid, &g_chart}) {
         int n = std::min(k == &g_mid ? m : c, kMidCheck);
         k->checked = n; k->saved = n;
@@ -2223,7 +2249,25 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     BytesTuple* got = game_FileCacheGet(&bt, path, nullptr);  // the same cached bytes the game's step reads
     if (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length) return orig_ChartStep(scanner, song, mi);
     const uint8_t* bytes = (const uint8_t*)got->arr + kArrayData;
-    midscan::Result r = isMid ? midscan::scan(bytes, (size_t)got->count) : chartscan::scan(bytes, (size_t)got->count);
+    size_t nBytes = (size_t)got->count;
+    // The read-ahead workers have usually read this chart already: use their answer when it is
+    // for these exact bytes (the chart just served to the game), else read it here.
+    PfFile* pre = t_lastChart.get();
+    bool usePre = pre && pre->scanned && pre->mid == isMid && pre->data.size() == nBytes && memcmp(pre->data.data(), bytes, nBytes) == 0;
+    if (!usePre) {
+        // .mid charts reach the file cache through a pooled read FST doesn't serve; the
+        // read-ahead copy of the same path still has the answer and the MD5.
+        if (Prefetch* pf = g_pf.load(std::memory_order_acquire); pf && t_inScanLoop) {
+            if (auto f = pf_take(pf, path); f && f->scanned && f->mid == isMid && f->data.size() == nBytes &&
+                                             memcmp(f->data.data(), bytes, nBytes) == 0) {
+                t_lastChart = std::move(f);  // also lets the MD5 below reuse its digest
+                pre = t_lastChart.get();
+                usePre = true;
+            }
+        }
+    }
+    midscan::Result r = usePre ? pre->scan : isMid ? midscan::scan(bytes, nBytes) : chartscan::scan(bytes, nBytes);
+    if (usePre) k.pre++;
     if (!r.ok || (r.hasVocals && !r.vocalsClean && !r.vocalsWarn)) { k.unsure++; return orig_ChartStep(scanner, song, mi); }
     uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
 
@@ -2294,7 +2338,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     ULONGLONG t0 = GetTickCount64();
     struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
     uint64_t sl0 = g_snapListHits;
-    uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup}, w0[2] = {g_mid.warned, g_chart.warned};
+    uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup}, w0[2] = {g_mid.warned, g_chart.warned}, pa0[2] = {g_mid.pre, g_chart.pre};
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
     if (orig_ChartStep) mid_check_save();
@@ -2303,8 +2347,8 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
         for (int i = 0; i < 2; i++) {
             NativeStep& k = *ks[i];
             if (k.envOff) continue;
-            logf("native %s step: %llu charts native (%llu duplicates, %llu vocals warnings reported), %llu run by the game for the self-check, %llu left to the game (%s)%s", k.name,
-                 (unsigned long long)(k.native - n0[i]), (unsigned long long)(k.dup - d0[i]), (unsigned long long)(k.warned - w0[i]), (unsigned long long)(k.game - ga0[i]), (unsigned long long)(k.unsure - u0[i]),
+            logf("native %s step: %llu charts native (%llu read ahead; %llu duplicates, %llu vocals warnings reported), %llu run by the game for the self-check, %llu left to the game (%s)%s", k.name,
+                 (unsigned long long)(k.native - n0[i]), (unsigned long long)(k.pre - pa0[i]), (unsigned long long)(k.dup - d0[i]), (unsigned long long)(k.warned - w0[i]), (unsigned long long)(k.game - ga0[i]), (unsigned long long)(k.unsure - u0[i]),
                  i == 0 ? "unusual file or vocals" : "unusual file", k.off ? "; native path is OFF" : "");
         }
     }
