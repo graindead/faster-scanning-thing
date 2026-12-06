@@ -12,6 +12,10 @@
 - The folder walk's self-check (the first scan of each session walked the Songs folders the
   game's way too, to compare) is now kept in `FST.midcheck` like the chart self-checks, so it runs
   once per FST version instead of once per session. That saves about 1.3 s on the first scan.
+- **Reading ahead works on rescans too.** On a rescan the game only re-reads folders that aren't
+  in the song cache (new songs, changed ones, duplicates), but the read-ahead started from the
+  first folder and never caught up with the ones the game wanted. It now skips folders already in
+  the cache. On a 31,000-chart library an F9 rescan went from 3.8 s to 3.6 s.
 
 ## v1.7.4
 

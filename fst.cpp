@@ -44,6 +44,7 @@
 #include <intrin.h>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include "forwards.h"
 #include "midscan.h"
 #include "chartscan.h"
@@ -567,6 +568,30 @@ static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
     return f;
 }
 
+// Folders already in the library (loaded from songcache.bin): the scan loop skips those it
+// finds unchanged, so on a rescan the read-ahead only takes the others.
+static constexpr uintptr_t RVA_LibraryListOwner = 0x3cb5ab8;  // static field 0: List<SongEntry>
+static constexpr size_t kSongEntryFolder = 0x30;
+static int library_folders(std::vector<std::u16string>& out) {
+    __try {
+        void* cls = *(void**)(g_base + RVA_LibraryListOwner);
+        if (!cls || !*(int32_t*)((uint8_t*)cls + 0xe0)) return 1;  // not initialised: empty
+        void* statics = *(void**)((uint8_t*)cls + 0xb8);
+        Il2CppObject* list = statics ? *(Il2CppObject**)statics : nullptr;
+        Il2CppArray* items = list ? *(Il2CppArray**)((uint8_t*)list + 0x10) : nullptr;
+        int32_t size = list ? *(int32_t*)((uint8_t*)list + 0x18) : 0;
+        if (!items || size <= 0 || (uintptr_t)size > items->max_length) return 1;
+        auto** e = (Il2CppObject**)((uint8_t*)items + kArrayData);
+        for (int32_t i = 0; i < size; i++) {
+            Il2CppString* f = e[i] ? *(Il2CppString**)((uint8_t*)e[i] + kSongEntryFolder) : nullptr;
+            if (f && f->length > 0) out.emplace_back(f->chars, (size_t)f->length);
+        }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static void pf_start(Il2CppObject* scanner) {
     auto* set = at<Il2CppObject*>(scanner, kScannerPathSet);
     if (!set) return;
@@ -580,12 +605,22 @@ static void pf_start(Il2CppObject* scanner) {
     for (int32_t i = 0; i < lastIndex; i++)
         if (hs[i].hashCode >= 0 && hs[i].value) p->folders.emplace_back(hs[i].value->chars, (size_t)hs[i].value->length);
     if ((int32_t)p->folders.size() != count) { logf("prefetch: walked %zu of %d paths; off", p->folders.size(), count); delete p; return; }
+    size_t all = p->folders.size();
+    std::vector<std::u16string> lib;
+    if (library_folders(lib) && !lib.empty()) {
+        std::unordered_set<std::u16string> cached;
+        cached.reserve(lib.size() * 2);
+        for (auto& f : lib) cached.insert(pf_key(f.data(), f.size()));
+        std::vector<std::u16string> rest;
+        for (auto& f : p->folders) if (!cached.count(pf_key(f.data(), f.size()))) rest.push_back(std::move(f));
+        p->folders = std::move(rest);
+    }
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
     unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
     for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
     g_pf = p;
-    logf("prefetch: started for %zu folders on %u threads", p->folders.size(), n);
+    logf("prefetch: started for %zu folders on %u threads (%zu already in the song cache)", p->folders.size(), n, all - p->folders.size());
 }
 
 static void pf_stop() {
