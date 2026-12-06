@@ -46,7 +46,7 @@
 #include <unordered_map>
 #include "forwards.h"
 
-static const char* kVersion = "1.7.3";
+static const char* kVersion = "1.7.4";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -118,60 +118,60 @@ static void logf(const char* fmt, ...) {
 // guessed were worked out from fields and usage. Log only: nothing else uses them.
 struct ReadableName { const char* obfuscated; const char* name; bool guessed; };
 static const ReadableName kReadableNames[] = {
-    {u8"ʵʸʸʲˁˁʾʶʿʿʷ", "MidiEvent", false},
-    {u8"ʶʶʺʷˀʵʽʺʾʶʸ", "ChannelEvent", false},
-    {u8"ʶˁʳʶʽʳʸʺʾʾˀ", "NoteEvent", false},
-    {u8"ʿʴʲʽʳʽʾʻʽʵʴ", "MetaEvent", false},
-    {u8"ʻˁʸʴʹʿʺˁˁʸʶ", "BaseTextEvent", false},
-    {u8"ʹʼʺʴʴʾʷʵʸˀʿ", "SysExEvent", false},
-    {u8"ʶʹʿʷʸʿʼʵʷʴʾ", "NoteOnEvent", false},
-    {u8"ʿʺʷʾʺʵˁʺʻʳʺ", "NoteOffEvent", false},
-    {u8"ʲʹʾʲʵʹʽʳʸʸʿ", "ControlChangeEvent", false},
-    {u8"ʲʿʲʴˀʵʺʷʶʾʺ", "NoteAftertouchEvent", false},
-    {u8"ʹʼʵʹʺˁˀʲˀʵʷ", "ProgramChangeEvent", false},
-    {u8"ʽʶˀʷʶʺʸʺˀʲʳ", "PitchBendEvent", false},
-    {u8"ˀʺʸʳʺʺʾʴʽʶʸ", "ChannelAftertouchEvent", false},
-    {u8"ʻʻʹʲʽʽʸˀʽʺˀ", "NormalSysExEvent", false},
-    {u8"ˀʷʲʾʵʻʼʷʶʲʶ", "EscapeSysExEvent", false},
-    {u8"ʲʵʸʻˀʸʹʻˁʿʶ", "TimeSignatureEvent", false},
-    {u8"ʳʺʳʾʲʵˁʻʴʺʵ", "SequenceNumberEvent", false},
-    {u8"ʳʽʲʻʸʶʽʳʺʷʴ", "PortPrefixEvent", false},
-    {u8"ʴʴˀʽˁʹʳʺʽʻʼ", "UnknownMetaEvent", false},
-    {u8"ʷʲʿʷʲʶʴʲʳʳʷ", "SetTempoEvent", false},
-    {u8"ʹʷˁʷʻʴʿʼʷʻʾ", "EndOfTrackEvent", false},
-    {u8"ʹˀʹʳʿˁˁʸʼʲʵ", "KeySignatureEvent", false},
-    {u8"ʺʲʷʾʲʿʾʷʽʿʼ", "SequencerSpecificEvent", false},
-    {u8"ˁʳʷʾʻʼˁʽʺʴʶ", "SmpteOffsetEvent", false},
-    {u8"ˁʹʲʿʽʽʸʾʹʲʹ", "ChannelPrefixEvent", false},
-    {u8"ʳˀʼʴʿʲʹʶʼʵʺ", "DeviceNameEvent", false},
-    {u8"ʴʻʾʾˁʻʹˁˁʿʺ", "InstrumentNameEvent", false},
-    {u8"ʶʾʶˁʿʾʲʼʳʶʵ", "CuePointEvent", false},
-    {u8"ʷʼʲʷʷʳʲʺʳʾʵ", "LyricEvent", false},
-    {u8"ʻʳˁʽʴʲʵʸˀʷʼ", "CopyrightNoticeEvent", false},
-    {u8"ʿʺʺʲʵʾʻˁʿʹʵ", "ProgramNameEvent", false},
-    {u8"ʿʼʼʵʳʺʿʲʷʶʾ", "MarkerEvent", false},
-    {u8"ˀʾʴʽʲʺʹʲʼʶʳ", "SequenceTrackNameEvent", false},
-    {u8"ˁʲʾʸʷʿʶʻʷʵʶ", "TextEvent", false},
-    {u8"ʺʾʺˀʾʶʲʷʷʺʳ", "PhaseShiftSysexEvent", false},
-    {u8"ʺʷʽʿʲʸˀʿʳʳʺ", "ChartObject", true},
-    {u8"ʼʿʷʵʲʶʽʵʿʳʷ", "SustainedChartObject", true},
-    {u8"ʾʳʿʽʸʸʷʾʼʴʿ", "Note", true},
-    {u8"ʼʳʿʼʼʾʺʿʺʸʸ", "TempoChange", true},
-    {u8"ʵʴʻʵʶʾʵʾʳʵʺ", "TimeSignatureChange", true},
-    {u8"ʴʻʺʲʸʿʴʴʽˁˀ", "VenueEvent", true},
-    {u8"ʶʿʺʴʻʽʶʽʺʼʺ", "Section", true},
-    {u8"ʼʿʲˀʼˀʵʹʼʳʾ", "GlobalEvent", true},
-    {u8"ʹʿʸʷʲʻˁʺʿʷʵ", "VocalsEvent", true},
-    {u8"ʲˀʿʹʹʻʵʺʴʻʷ", "TrackEvent", true},
-    {u8"ʲʵʺʹʿʵʹʷʿʲʻ", "DrumFill", true},
-    {u8"ʳʷʸʽʳʹʶˁʺʳʿ", "Lane", true},
-    {u8"ʵʷʳˁʶʺʼʲʵʴʴ", "Solo", true},
-    {u8"ʷʲʷʴʹʸʲʲʿʹʾ", "VocalPhrase", true},
-    {u8"ʸʵʵʾʿˀʺʽʲʾˁ", "StarPowerPhrase", true},
-    {u8"ʷʿʽʽʵʻʶʹʼʼʺ", "ChartReadContext", true},
-    {u8"ˁʽˀʻʿʿʳʸʵʴʵ", "ObjectPool<T>", true},
-    {u8"ʺˀʹʻˀʾʸʻʾʽʺ", "SongScanner", true},
-    {u8"ˁʴʻʹʵʶʲʺʸˁʾ", "FileCache", true},
+    {u8"ÊµÊ¸Ê¸Ê²ËËÊ¾Ê¶Ê¿Ê¿Ê·", "MidiEvent", false},
+    {u8"Ê¶Ê¶ÊºÊ·Ë€ÊµÊ½ÊºÊ¾Ê¶Ê¸", "ChannelEvent", false},
+    {u8"Ê¶ËÊ³Ê¶Ê½Ê³Ê¸ÊºÊ¾Ê¾Ë€", "NoteEvent", false},
+    {u8"Ê¿Ê´Ê²Ê½Ê³Ê½Ê¾Ê»Ê½ÊµÊ´", "MetaEvent", false},
+    {u8"Ê»ËÊ¸Ê´Ê¹Ê¿ÊºËËÊ¸Ê¶", "BaseTextEvent", false},
+    {u8"Ê¹Ê¼ÊºÊ´Ê´Ê¾Ê·ÊµÊ¸Ë€Ê¿", "SysExEvent", false},
+    {u8"Ê¶Ê¹Ê¿Ê·Ê¸Ê¿Ê¼ÊµÊ·Ê´Ê¾", "NoteOnEvent", false},
+    {u8"Ê¿ÊºÊ·Ê¾ÊºÊµËÊºÊ»Ê³Êº", "NoteOffEvent", false},
+    {u8"Ê²Ê¹Ê¾Ê²ÊµÊ¹Ê½Ê³Ê¸Ê¸Ê¿", "ControlChangeEvent", false},
+    {u8"Ê²Ê¿Ê²Ê´Ë€ÊµÊºÊ·Ê¶Ê¾Êº", "NoteAftertouchEvent", false},
+    {u8"Ê¹Ê¼ÊµÊ¹ÊºËË€Ê²Ë€ÊµÊ·", "ProgramChangeEvent", false},
+    {u8"Ê½Ê¶Ë€Ê·Ê¶ÊºÊ¸ÊºË€Ê²Ê³", "PitchBendEvent", false},
+    {u8"Ë€ÊºÊ¸Ê³ÊºÊºÊ¾Ê´Ê½Ê¶Ê¸", "ChannelAftertouchEvent", false},
+    {u8"Ê»Ê»Ê¹Ê²Ê½Ê½Ê¸Ë€Ê½ÊºË€", "NormalSysExEvent", false},
+    {u8"Ë€Ê·Ê²Ê¾ÊµÊ»Ê¼Ê·Ê¶Ê²Ê¶", "EscapeSysExEvent", false},
+    {u8"Ê²ÊµÊ¸Ê»Ë€Ê¸Ê¹Ê»ËÊ¿Ê¶", "TimeSignatureEvent", false},
+    {u8"Ê³ÊºÊ³Ê¾Ê²ÊµËÊ»Ê´ÊºÊµ", "SequenceNumberEvent", false},
+    {u8"Ê³Ê½Ê²Ê»Ê¸Ê¶Ê½Ê³ÊºÊ·Ê´", "PortPrefixEvent", false},
+    {u8"Ê´Ê´Ë€Ê½ËÊ¹Ê³ÊºÊ½Ê»Ê¼", "UnknownMetaEvent", false},
+    {u8"Ê·Ê²Ê¿Ê·Ê²Ê¶Ê´Ê²Ê³Ê³Ê·", "SetTempoEvent", false},
+    {u8"Ê¹Ê·ËÊ·Ê»Ê´Ê¿Ê¼Ê·Ê»Ê¾", "EndOfTrackEvent", false},
+    {u8"Ê¹Ë€Ê¹Ê³Ê¿ËËÊ¸Ê¼Ê²Êµ", "KeySignatureEvent", false},
+    {u8"ÊºÊ²Ê·Ê¾Ê²Ê¿Ê¾Ê·Ê½Ê¿Ê¼", "SequencerSpecificEvent", false},
+    {u8"ËÊ³Ê·Ê¾Ê»Ê¼ËÊ½ÊºÊ´Ê¶", "SmpteOffsetEvent", false},
+    {u8"ËÊ¹Ê²Ê¿Ê½Ê½Ê¸Ê¾Ê¹Ê²Ê¹", "ChannelPrefixEvent", false},
+    {u8"Ê³Ë€Ê¼Ê´Ê¿Ê²Ê¹Ê¶Ê¼ÊµÊº", "DeviceNameEvent", false},
+    {u8"Ê´Ê»Ê¾Ê¾ËÊ»Ê¹ËËÊ¿Êº", "InstrumentNameEvent", false},
+    {u8"Ê¶Ê¾Ê¶ËÊ¿Ê¾Ê²Ê¼Ê³Ê¶Êµ", "CuePointEvent", false},
+    {u8"Ê·Ê¼Ê²Ê·Ê·Ê³Ê²ÊºÊ³Ê¾Êµ", "LyricEvent", false},
+    {u8"Ê»Ê³ËÊ½Ê´Ê²ÊµÊ¸Ë€Ê·Ê¼", "CopyrightNoticeEvent", false},
+    {u8"Ê¿ÊºÊºÊ²ÊµÊ¾Ê»ËÊ¿Ê¹Êµ", "ProgramNameEvent", false},
+    {u8"Ê¿Ê¼Ê¼ÊµÊ³ÊºÊ¿Ê²Ê·Ê¶Ê¾", "MarkerEvent", false},
+    {u8"Ë€Ê¾Ê´Ê½Ê²ÊºÊ¹Ê²Ê¼Ê¶Ê³", "SequenceTrackNameEvent", false},
+    {u8"ËÊ²Ê¾Ê¸Ê·Ê¿Ê¶Ê»Ê·ÊµÊ¶", "TextEvent", false},
+    {u8"ÊºÊ¾ÊºË€Ê¾Ê¶Ê²Ê·Ê·ÊºÊ³", "PhaseShiftSysexEvent", false},
+    {u8"ÊºÊ·Ê½Ê¿Ê²Ê¸Ë€Ê¿Ê³Ê³Êº", "ChartObject", true},
+    {u8"Ê¼Ê¿Ê·ÊµÊ²Ê¶Ê½ÊµÊ¿Ê³Ê·", "SustainedChartObject", true},
+    {u8"Ê¾Ê³Ê¿Ê½Ê¸Ê¸Ê·Ê¾Ê¼Ê´Ê¿", "Note", true},
+    {u8"Ê¼Ê³Ê¿Ê¼Ê¼Ê¾ÊºÊ¿ÊºÊ¸Ê¸", "TempoChange", true},
+    {u8"ÊµÊ´Ê»ÊµÊ¶Ê¾ÊµÊ¾Ê³ÊµÊº", "TimeSignatureChange", true},
+    {u8"Ê´Ê»ÊºÊ²Ê¸Ê¿Ê´Ê´Ê½ËË€", "VenueEvent", true},
+    {u8"Ê¶Ê¿ÊºÊ´Ê»Ê½Ê¶Ê½ÊºÊ¼Êº", "Section", true},
+    {u8"Ê¼Ê¿Ê²Ë€Ê¼Ë€ÊµÊ¹Ê¼Ê³Ê¾", "GlobalEvent", true},
+    {u8"Ê¹Ê¿Ê¸Ê·Ê²Ê»ËÊºÊ¿Ê·Êµ", "VocalsEvent", true},
+    {u8"Ê²Ë€Ê¿Ê¹Ê¹Ê»ÊµÊºÊ´Ê»Ê·", "TrackEvent", true},
+    {u8"Ê²ÊµÊºÊ¹Ê¿ÊµÊ¹Ê·Ê¿Ê²Ê»", "DrumFill", true},
+    {u8"Ê³Ê·Ê¸Ê½Ê³Ê¹Ê¶ËÊºÊ³Ê¿", "Lane", true},
+    {u8"ÊµÊ·Ê³ËÊ¶ÊºÊ¼Ê²ÊµÊ´Ê´", "Solo", true},
+    {u8"Ê·Ê²Ê·Ê´Ê¹Ê¸Ê²Ê²Ê¿Ê¹Ê¾", "VocalPhrase", true},
+    {u8"Ê¸ÊµÊµÊ¾Ê¿Ë€ÊºÊ½Ê²Ê¾Ë", "StarPowerPhrase", true},
+    {u8"Ê·Ê¿Ê½Ê½ÊµÊ»Ê¶Ê¹Ê¼Ê¼Êº", "ChartReadContext", true},
+    {u8"ËÊ½Ë€Ê»Ê¿Ê¿Ê³Ê¸ÊµÊ´Êµ", "ObjectPool<T>", true},
+    {u8"ÊºË€Ê¹Ê»Ë€Ê¾Ê¸Ê»Ê¾Ê½Êº", "SongScanner", true},
+    {u8"ËÊ´Ê»Ê¹ÊµÊ¶Ê²ÊºÊ¸ËÊ¾", "FileCache", true},
 };
 
 static std::string readable_class_name(const char* n) {
@@ -1832,7 +1832,7 @@ static bool rebuild_song_select(Il2CppObject* menu) {
         *(int32_t*)((uint8_t*)menu + kMenuScroll) = scroll;
         *(int32_t*)((uint8_t*)menu + kMenuRow) = sel - scroll;
     }
-    (*(void (**)(Il2CppObject*, void*))(k + 0x188))(menu, *(void**)(k + 0x190));  // what Select(…, true) runs
+    (*(void (**)(Il2CppObject*, void*))(k + 0x188))(menu, *(void**)(k + 0x190));  // what Select(â€¦, true) runs
     return true;
 }
 
@@ -1887,34 +1887,34 @@ static void net_log_line(const std::string& line) {
 // one is its interface slot 5. This table is what slot 5 returns for each class (this build).
 struct MsgClassType { const char* cls; int type; };
 static const MsgClassType kMsgClassTypes[] = {
-    {u8"ʾʼʸʻˀˀʲˀʹʵˀ", 27},
-    {u8"ˁʹʽʻʼʷʸʻˀʲʽ", 2},
-    {u8"ˀˁʲʳʸʷʲʳˀʿʽ", 22},
-    {u8"ʻʴʻʵʲʵʴʹʷˀʺ", 14},
-    {u8"ʾʳʺʽˁʽʻʶʽʶʵ", 7},
-    {u8"ʼʶʻʹʾʷʻʷʾˁʸ", 25},
-    {u8"ʽʲʻˁʿʾˁʸʵʲʼ", 18},
-    {u8"ʾʹˁʹʲʸʸʶʴʺʺ", 12},
-    {u8"ʶʿʷʳʾʳʶʸʻʵʽ", 24},
-    {u8"ʵʹʿʸˀʸʺʽʲʻʳ", 1},
-    {u8"ʴʶʴʲʽʹʲʿʵʲʸ", 26},
-    {u8"ʴʺʼʹʸʳˁˁˁˁʲ", 17},
-    {u8"ʹʺʿʳʽʷʺʳʹˀʼ", 16},
-    {u8"ʴʺʻʿʽʻʵʲʷʴʳ", 13},
-    {u8"ʹʷʻʺʻʴˁʷʿʷʼ", 20},
-    {u8"ʻʺʳˁʹʲʴʻˁʵˀ", 28},
-    {u8"ʾʼˁʷʺʵʳʺʵʽˁ", 23},
-    {u8"ʻʾʵʵʷʹʸʹʼʷʼ", 9},
-    {u8"ʵʴˀʵʺʿʹʿʾʺʸ", 19},
-    {u8"ʶʺʵˀʴʴʺʻʷʾʻ", 6},
-    {u8"ʻʼʻʷʳʴˁʳʽˁʳ", 3},
-    {u8"ʿʹʴʺʹʻʴʽʴʿʿ", 5},
-    {u8"ʷʶʼʽʼʴˁʿʷʷʾ", 4},
-    {u8"ʵʷʳʹʶʾʳʴʺʶˀ", 21},
-    {u8"ʽˁʲʽʵʸʶʽʹˁʶ", 10},
-    {u8"ʽˀʸˁʹʿˀʳʿʶʾ", 11},
-    {u8"ʸʳʻʵˁʵʼʿʷʷˁ", 8},
-    {u8"ʵʻʸˀˁʹʻʿʹʽʹ", 15},
+    {u8"Ê¾Ê¼Ê¸Ê»Ë€Ë€Ê²Ë€Ê¹ÊµË€", 27},
+    {u8"ËÊ¹Ê½Ê»Ê¼Ê·Ê¸Ê»Ë€Ê²Ê½", 2},
+    {u8"Ë€ËÊ²Ê³Ê¸Ê·Ê²Ê³Ë€Ê¿Ê½", 22},
+    {u8"Ê»Ê´Ê»ÊµÊ²ÊµÊ´Ê¹Ê·Ë€Êº", 14},
+    {u8"Ê¾Ê³ÊºÊ½ËÊ½Ê»Ê¶Ê½Ê¶Êµ", 7},
+    {u8"Ê¼Ê¶Ê»Ê¹Ê¾Ê·Ê»Ê·Ê¾ËÊ¸", 25},
+    {u8"Ê½Ê²Ê»ËÊ¿Ê¾ËÊ¸ÊµÊ²Ê¼", 18},
+    {u8"Ê¾Ê¹ËÊ¹Ê²Ê¸Ê¸Ê¶Ê´ÊºÊº", 12},
+    {u8"Ê¶Ê¿Ê·Ê³Ê¾Ê³Ê¶Ê¸Ê»ÊµÊ½", 24},
+    {u8"ÊµÊ¹Ê¿Ê¸Ë€Ê¸ÊºÊ½Ê²Ê»Ê³", 1},
+    {u8"Ê´Ê¶Ê´Ê²Ê½Ê¹Ê²Ê¿ÊµÊ²Ê¸", 26},
+    {u8"Ê´ÊºÊ¼Ê¹Ê¸Ê³ËËËËÊ²", 17},
+    {u8"Ê¹ÊºÊ¿Ê³Ê½Ê·ÊºÊ³Ê¹Ë€Ê¼", 16},
+    {u8"Ê´ÊºÊ»Ê¿Ê½Ê»ÊµÊ²Ê·Ê´Ê³", 13},
+    {u8"Ê¹Ê·Ê»ÊºÊ»Ê´ËÊ·Ê¿Ê·Ê¼", 20},
+    {u8"Ê»ÊºÊ³ËÊ¹Ê²Ê´Ê»ËÊµË€", 28},
+    {u8"Ê¾Ê¼ËÊ·ÊºÊµÊ³ÊºÊµÊ½Ë", 23},
+    {u8"Ê»Ê¾ÊµÊµÊ·Ê¹Ê¸Ê¹Ê¼Ê·Ê¼", 9},
+    {u8"ÊµÊ´Ë€ÊµÊºÊ¿Ê¹Ê¿Ê¾ÊºÊ¸", 19},
+    {u8"Ê¶ÊºÊµË€Ê´Ê´ÊºÊ»Ê·Ê¾Ê»", 6},
+    {u8"Ê»Ê¼Ê»Ê·Ê³Ê´ËÊ³Ê½ËÊ³", 3},
+    {u8"Ê¿Ê¹Ê´ÊºÊ¹Ê»Ê´Ê½Ê´Ê¿Ê¿", 5},
+    {u8"Ê·Ê¶Ê¼Ê½Ê¼Ê´ËÊ¿Ê·Ê·Ê¾", 4},
+    {u8"ÊµÊ·Ê³Ê¹Ê¶Ê¾Ê³Ê´ÊºÊ¶Ë€", 21},
+    {u8"Ê½ËÊ²Ê½ÊµÊ¸Ê¶Ê½Ê¹ËÊ¶", 10},
+    {u8"Ê½Ë€Ê¸ËÊ¹Ê¿Ë€Ê³Ê¿Ê¶Ê¾", 11},
+    {u8"Ê¸Ê³Ê»ÊµËÊµÊ¼Ê¿Ê·Ê·Ë", 8},
+    {u8"ÊµÊ»Ê¸Ë€ËÊ¹Ê»Ê¿Ê¹Ê½Ê¹", 15},
 };
 static int msg_type_of(Il2CppObject* msg) {
     if (!msg || !il2cpp.class_get_name) return -1;
@@ -2101,6 +2101,7 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
 // also run the game's step and compare; any difference turns the native path off.
 // FST_MIDSCAN=0 turns it off; FST_MIDSCAN=check compares every chart (no speedup).
 #include "midscan.h"
+#include "chartscan.h"
 static constexpr uintptr_t RVA_ChartStep = 0xc6e50;
 static const uint8_t kChartStepPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18};
 static constexpr uintptr_t RVA_IsMidiChart = 0x327a20;         // bool (SongEntry*, MI*)
@@ -2136,38 +2137,66 @@ static bool (*game_TryGetByChecksum)(const void*, Il2CppObject**, void*);
 static bool (*game_ChecksumEquals)(const void*, const void*, void*);
 static Il2CppString* (*game_Concat4)(Il2CppString*, Il2CppString*, Il2CppString*, Il2CppString*, void*);
 static void (*game_ListAdd)(Il2CppObject*, Il2CppObject*, void*);
-static const bool g_midCheckAll = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"FST_MIDSCAN", v, 8) && !_wcsicmp(v, L"check"); }();
-static const bool g_midEnvOff = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"FST_MIDSCAN", v, 4) && v[0] == L'0'; }();
-static std::atomic<bool> g_midOff{false};
-static std::atomic<int> g_midChecked{0};
-static std::atomic<uint64_t> g_midNative{0}, g_midGame{0}, g_midUnsure{0}, g_midDup{0};
+// One of these per chart type the native step reads (.mid via midscan.h, .chart via
+// chartscan.h). FST_MIDSCAN / FST_CHARTSCAN: 0 = off, check = compare every chart.
+struct NativeStep {
+    const char* name;
+    bool checkAll, envOff;
+    std::atomic<bool> off{false};
+    std::atomic<int> checked{0}, saved{-1};
+    std::atomic<uint64_t> seen{0}, native{0}, game{0}, unsure{0}, dup{0};
+    NativeStep(const char* n, const wchar_t* var) : name(n) {
+        wchar_t v[8] = {};
+        bool set = GetEnvironmentVariableW(var, v, 8) != 0;
+        checkAll = set && !_wcsicmp(v, L"check");
+        envOff = set && v[0] == L'0';
+    }
+};
+static NativeStep g_mid(".mid", L"FST_MIDSCAN"), g_chart(".chart", L"FST_CHARTSCAN");
 
 // The self-check's progress is kept in FST.midcheck next to the dll, so it carries over
-// between game sessions: once kMidCheck charts have matched with this FST version, later
-// sessions (and small F9 rescans) skip straight to the native path. After that, one
-// chart in kMidSpotCheck is still compared. A failure resets the count to 0.
+// between game sessions: once kMidCheck charts of a type have matched with this FST
+// version, later sessions (and small F9 rescans) skip straight to the native path. After
+// that, one chart in kMidSpotCheck is still compared. A failure resets that count to 0.
 static constexpr int kMidSpotCheck = 64;
 static wchar_t g_midCheckPath[MAX_PATH];
-static std::atomic<int> g_midSaved{-1};      // count last written to FST.midcheck
-static std::atomic<uint64_t> g_midSeen{0};   // charts that reached the native-or-check decision
+static std::mutex g_midCheckMu;
 
-static void mid_check_save(int n) {
-    if (!g_midCheckPath[0] || g_midCheckAll || g_midSaved.exchange(n) == n) return;
-    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d\n", kVersion, n); fclose(f); }
+static void mid_check_save() {
+    if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
+    std::lock_guard<std::mutex> lk(g_midCheckMu);
+    int m = std::min(g_mid.checked.load(), kMidCheck), c = std::min(g_chart.checked.load(), kMidCheck);
+    bool sameM = g_mid.saved.exchange(m) == m, sameC = g_chart.saved.exchange(c) == c;
+    if (sameM && sameC) return;
+    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d .chart self-check %d\n", kVersion, m, c); fclose(f); }
 }
 
 static void mid_check_load() {
-    if (!g_midCheckPath[0] || g_midCheckAll) return;
+    if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
     FILE* f = _wfopen(g_midCheckPath, L"r");
     if (!f) return;
-    char ver[32] = {}; int n = 0;
-    bool ok = fscanf(f, "FST %31s .mid self-check %d", ver, &n) == 2 && !strcmp(ver, kVersion) && n >= 0;
+    char ver[32] = {}; int m = 0, c = 0;
+    bool ok = fscanf(f, "FST %31s .mid self-check %d .chart self-check %d", ver, &m, &c) == 3 && !strcmp(ver, kVersion) && m >= 0 && c >= 0;
     fclose(f);
     if (!ok) return;
-    n = std::min(n, kMidCheck);
-    g_midChecked = n; g_midSaved = n;
-    if (n == kMidCheck) logf("native .mid step: self-check already passed with this version (FST.midcheck); spot-checking 1 chart in %d", kMidSpotCheck);
-    else if (n) logf("native .mid step: %d of %d self-check charts already matched (FST.midcheck)", n, kMidCheck);
+    for (auto* k : {&g_mid, &g_chart}) {
+        int n = std::min(k == &g_mid ? m : c, kMidCheck);
+        k->checked = n; k->saved = n;
+        if (n == kMidCheck) logf("native %s step: self-check already passed with this version (FST.midcheck); spot-checking 1 chart in %d", k->name, kMidSpotCheck);
+        else if (n) logf("native %s step: %d of %d self-check charts already matched (FST.midcheck)", k->name, n, kMidCheck);
+    }
+}
+
+static bool ends_with_ci(Il2CppString* s, const char16_t* suf) {
+    size_t n = std::char_traits<char16_t>::length(suf);
+    if (!s || (size_t)s->length < n) return false;
+    const char16_t* p = s->chars + s->length - n;
+    for (size_t i = 0; i < n; i++) {
+        char16_t a = p[i], b = suf[i];
+        if (a >= u'A' && a <= u'Z') a = (char16_t)(a + 32);
+        if (a != b) return false;
+    }
+    return true;
 }
 
 static int32_t list_size(Il2CppObject* list) { return list ? at<int32_t>(list, 0x18) : -1; }
@@ -2183,37 +2212,40 @@ static int allow_duplicates() {
 }
 
 static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
-    if (g_midOff.load(std::memory_order_relaxed) || !scanner || !song || at<uint8_t>(song, kSeIsEnc) || at<uint8_t>(song, kSeIsSng) ||
-        !at<Il2CppObject*>(song, kSeScores) || !game_IsMidiChart(song, nullptr))
+    if (!scanner || !song || at<uint8_t>(song, kSeIsEnc) || at<uint8_t>(song, kSeIsSng) || !at<Il2CppObject*>(song, kSeScores))
         return orig_ChartStep(scanner, song, mi);
+    bool isMid = game_IsMidiChart(song, nullptr);
+    NativeStep& k = isMid ? g_mid : g_chart;
+    if (k.envOff || k.off.load(std::memory_order_relaxed)) return orig_ChartStep(scanner, song, mi);
     Il2CppString* path = game_GetChartPath(song, nullptr);
-    if (!path) return orig_ChartStep(scanner, song, mi);
+    if (!path || (!isMid && !ends_with_ci(path, u".chart"))) return orig_ChartStep(scanner, song, mi);
     BytesTuple bt{};
     BytesTuple* got = game_FileCacheGet(&bt, path, nullptr);  // the same cached bytes the game's step reads
     if (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length) return orig_ChartStep(scanner, song, mi);
-    midscan::Result r = midscan::scan((const uint8_t*)got->arr + kArrayData, (size_t)got->count);
-    if (!r.ok || (r.hasVocals && !r.vocalsClean)) { g_midUnsure++; return orig_ChartStep(scanner, song, mi); }
+    const uint8_t* bytes = (const uint8_t*)got->arr + kArrayData;
+    midscan::Result r = isMid ? midscan::scan(bytes, (size_t)got->count) : chartscan::scan(bytes, (size_t)got->count);
+    if (!r.ok || (r.hasVocals && !r.vocalsClean)) { k.unsure++; return orig_ChartStep(scanner, song, mi); }
     uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
 
     bool ready = *(volatile uint8_t*)(g_base + RVA_ChartStepInit1) && *(volatile uint8_t*)(g_base + RVA_ChartStepInit2);
-    bool passed = g_midChecked.load() >= kMidCheck;
-    bool check = g_midCheckAll || !ready || !passed || g_midSeen++ % kMidSpotCheck == kMidSpotCheck - 1;
+    bool passed = k.checked.load() >= kMidCheck;
+    bool check = k.checkAll || !ready || !passed || k.seen++ % kMidSpotCheck == kMidSpotCheck - 1;
     if (check) {
         // Run the game's step and compare what it decided with what midscan predicted.
         int32_t warn0 = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn));
         bool res = orig_ChartStep(scanner, song, mi);
-        g_midGame++;
+        k.game++;
         uint64_t gameTracks = at<uint64_t>(song, kSeTracks);
         bool gameLyrics = at<uint8_t>(song, kSeLyrics) != 0;
         bool warned = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn)) != warn0;
         if (gameTracks != tracks || gameLyrics != r.lyrics || warned || (tracks == 0 && res)) {
-            if (!g_midOff.exchange(true)) {
-                g_midChecked = 0; mid_check_save(0);
-                logf("native .mid step self-check FAILED: game tracks %016llx lyrics %d warned %d, midscan %016llx lyrics %d; the game handles charts itself from now on",
-                     (unsigned long long)gameTracks, gameLyrics, warned, (unsigned long long)tracks, r.lyrics);
+            if (!k.off.exchange(true)) {
+                k.checked = 0; mid_check_save();
+                logf("native %s step self-check FAILED: game tracks %016llx lyrics %d warned %d result %d, FST %016llx lyrics %d; the game handles %s charts itself from now on",
+                     k.name, (unsigned long long)gameTracks, gameLyrics, warned, res, (unsigned long long)tracks, r.lyrics, k.name);
             }
-        } else if (!passed && ++g_midChecked == kMidCheck && !g_midCheckAll) {
-            logf("native .mid step self-check passed (%d charts)", kMidCheck);
+        } else if (!passed && ++k.checked == kMidCheck && !k.checkAll) {
+            logf("native %s step self-check passed (%d charts)", k.name, kMidCheck);
         }
         return res;
     }
@@ -2226,12 +2258,12 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         Il2CppObject* list = at<Il2CppObject*>(scanner, kScNoInstruments);
         if (!list) return orig_ChartStep(scanner, song, mi);  // the game would throw here; let it
         game_ListAdd(list, at<Il2CppObject*>(song, kSeFolder), addMI);
-        g_midNative++;
+        k.native++;
         return false;
     }
     bool ok = game_ComputeChecksum(song, false, nullptr);
     int allowDup = allow_duplicates();
-    if (allowDup < 0) { logf("native .mid step: duplicate setting unreadable; off"); g_midOff = true; return ok; }
+    if (allowDup < 0) { logf("native chart step: duplicate setting unreadable; off"); g_mid.off = true; g_chart.off = true; return ok; }
     if (!allowDup) {
         void* lib = *(void**)(g_base + RVA_LibraryTypeInfo);
         if (lib && at<int32_t>(lib, 0xe0)) {
@@ -2242,11 +2274,11 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
                 Il2CppObject* list = at<Il2CppObject*>(scanner, kScDuplicates);
                 Il2CppString* s = game_Concat4(at<Il2CppString*>(other, kSeFolder), *(Il2CppString**)(g_base + RVA_StrOpenParen),
                                                at<Il2CppString*>(song, kSeFolder), *(Il2CppString**)(g_base + RVA_StrCloseParen), nullptr);
-                if (list && s) { game_ListAdd(list, (Il2CppObject*)s, addMI); g_midDup++; }
+                if (list && s) { game_ListAdd(list, (Il2CppObject*)s, addMI); k.dup++; }
             }
         }
     }
-    g_midNative++;
+    k.native++;
     return ok;
 }
 
@@ -2256,14 +2288,20 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     ULONGLONG t0 = GetTickCount64();
     struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
     uint64_t sl0 = g_snapListHits;
-    uint64_t mn0 = g_midNative, mg0 = g_midGame, mu0 = g_midUnsure, md0 = g_midDup;
+    uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup};
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
-    if (orig_ChartStep && !g_midOff) mid_check_save(std::min(g_midChecked.load(), kMidCheck));
-    if (orig_ChartStep)
-        logf("native .mid step: %llu charts native (%llu duplicates reported), %llu run by the game for the self-check, %llu left to the game (unusual file or vocals)%s",
-             (unsigned long long)(g_midNative - mn0), (unsigned long long)(g_midDup - md0), (unsigned long long)(g_midGame - mg0), (unsigned long long)(g_midUnsure - mu0),
-             g_midOff ? "; native path is OFF" : "");
+    if (orig_ChartStep) mid_check_save();
+    if (orig_ChartStep) {
+        NativeStep* ks[2] = {&g_mid, &g_chart};
+        for (int i = 0; i < 2; i++) {
+            NativeStep& k = *ks[i];
+            if (k.envOff) continue;
+            logf("native %s step: %llu charts native (%llu duplicates reported), %llu run by the game for the self-check, %llu left to the game (%s)%s", k.name,
+                 (unsigned long long)(k.native - n0[i]), (unsigned long long)(k.dup - d0[i]), (unsigned long long)(k.game - ga0[i]), (unsigned long long)(k.unsure - u0[i]),
+                 i == 0 ? "unusual file or vocals" : "unusual file", k.off ? "; native path is OFF" : "");
+        }
+    }
     logf("full scan loop: %.1f s, pooled objects made fast %llu, via Activator %llu, non-empty pool lookups %llu, native MD5 %llu",
          (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
          (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));
@@ -2466,8 +2504,9 @@ static DWORD WINAPI init_thread(void*) {
     }
 
     uint8_t* cs = (uint8_t*)(g_base + RVA_ChartStep);
-    if (g_midEnvOff) {
-        logf("native .mid step off (FST_MIDSCAN=0)");
+    if (g_mid.envOff) logf("native .mid step off (FST_MIDSCAN=0)");
+    if (g_chart.envOff) logf("native .chart step off (FST_CHARTSCAN=0)");
+    if (g_mid.envOff && g_chart.envOff) {
     } else if (game_GetChartPath && memcmp(cs, kChartStepPrologue, sizeof kChartStepPrologue) == 0) {
         game_IsMidiChart = (decltype(game_IsMidiChart))(g_base + RVA_IsMidiChart);
         game_FileCacheGet = (decltype(game_FileCacheGet))(g_base + RVA_FileCacheGet);
@@ -2478,10 +2517,10 @@ static DWORD WINAPI init_thread(void*) {
         game_Concat4 = (decltype(game_Concat4))(g_base + RVA_StringConcat4);
         game_ListAdd = (decltype(game_ListAdd))(g_base + RVA_ListAdd);
         orig_ChartStep = (ChartStepFn)hook_prologue(nearMem, cs, sizeof kChartStepPrologue, (void*)hk_ChartStep);
-        logf("patched chart step (native .mid presence scan%s)", g_midCheckAll ? ", comparing every chart with the game" : "");
+        logf("patched chart step (native .mid and .chart presence scan%s)", g_mid.checkAll || g_chart.checkAll ? ", comparing charts with the game" : "");
         mid_check_load();
     } else {
-        logf("chart step code is not what FST expects; native .mid step off");
+        logf("chart step code is not what FST expects; native .mid and .chart steps off");
     }
 
     uint8_t* gvu = (uint8_t*)(g_base + RVA_BaseMenuUpdate);

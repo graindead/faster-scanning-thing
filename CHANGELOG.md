@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.7.4
+
+- **Faster scans of `.chart` charts.** Like `.mid` charts since v1.7.0, FST now reads which
+  difficulties each instrument has, whether drums are pro, and whether there are lyrics straight
+  from `notes.chart`, instead of the game building every note. On a 31,000-chart library (about
+  22,500 of them `.chart`), a full scan went from 33.0 s to 25.3 s, with the same
+  `songcache.bin` and `badsongs.txt`. Charts that are unusual in any way (not plain UTF-8,
+  malformed lines, odd lyric events) are still read by the game; on the test library that was 18
+  charts.
+- The `.chart` reading has its own self-check, kept in `FST.midcheck` like the `.mid` one, and
+  its own setting: `FST_CHARTSCAN=0` turns it off, and `FST_CHARTSCAN=check` compares every
+  chart.
+- `FST.log` notes how many `.chart` charts FST read, checked and left to the game.
+
 ## v1.7.3
 
 - **F9 rescans no longer read new `.mid` charts twice.** FST compared its own reading of the

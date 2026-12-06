@@ -13,7 +13,8 @@ their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero f
 What it changes:
 
 - Song scans take less time: on a 31,000-chart library, a full scan took 25 s with v1.7.0 instead
-  of 136 s without FST, and a rescan 3–4 s instead of 6. The song cache the
+  of 136 s without FST, v1.7.4 takes about another 8 s off that, and a rescan takes 3–4 s instead
+  of 6. The song cache the
   game writes is the same as without FST.
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
@@ -65,7 +66,16 @@ same library on one evening, as the time from starting the game until the song c
 | FST v1.7.0 | 27.5 s | 21.5 s |
 
 How much this helps depends on how many of your charts are `.mid`: about 9,200 of the 31,000
-were here. A library of mostly `.chart` files gains little.
+were here.
+
+FST v1.7.4 reads `.chart` charts the same way. Measured on the same library on another evening:
+
+| | Full scan | Scan loop only |
+|---|---|---|
+| FST v1.7.4 with `FST_CHARTSCAN=0` (same as v1.7.3) | 33.0 s | 26.7 s |
+| FST v1.7.4 | 25.3 s | 18.8–19.6 s |
+
+About 22,500 of the 31,000 charts were `.chart`.
 
 Times vary from day to day with whatever else the PC is doing (an earlier run of the same library
 took 102 s without FST), so compare rows within a table rather than across tables.
@@ -180,6 +190,7 @@ starting the game:
 | `FST_SEND_CHUNKS` | all | song-list batches sent per frame online, instead of all at once; `1` is the game's own pace, `0` turns it off |
 | `FST_SNAPSHOT` | on | `0` turns off the one-listing-per-scan shortcut (see How it works) |
 | `FST_MIDSCAN` | on | `0` turns off FST's own reading of `.mid` charts; `check` reads every chart both ways and compares (slower, for testing) |
+| `FST_CHARTSCAN` | on | the same for `.chart` charts |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 
 ## Game version
@@ -226,19 +237,23 @@ checks the first 300 answers of each kind against Windows, compares the first fo
 session with the game's own walk in full, and switches any part off for the rest of the session
 if anything differs. `FST_SNAPSHOT=0` turns this off.
 
-**Reading .mid charts.** For each chart, the game reads every event of the MIDI file into an
+**Reading .mid and .chart charts.** For each chart, the game reads every event of the MIDI file into an
 object, builds every note, and then keeps only a few facts: which difficulties each instrument
 has notes in, whether the drums count as pro drums, and whether the song has lyrics. That was the
 biggest single cost of a scan. FST reads those facts straight from the file's bytes, then lets the
-game do the rest of that step as usual (fingerprint, duplicate check). The rules were worked out
-with hundreds of test charts and then checked against the game's own results for every `.mid`
-chart in a 31,000-chart library, with no differences. Anything unusual goes to the game's code: a
-malformed or oddly laid-out file, lyrics on the edge of a vocal phrase, or a vocal track that
-could make the game list the song under "lyrics without matching vocal notes" in `badsongs.txt`.
-The first 200 `.mid` charts are read both ways and compared, and any difference switches this
-off until the game restarts. FST remembers in `FST.midcheck` how many have matched, so the check
-carries over between sessions and small F9 rescans don't redo it; after that, one `.mid` chart in
-64 is still compared. A difference also resets the count, and a new FST version starts it over.
+game do the rest of that step as usual (fingerprint, duplicate check). `.chart` files get the
+same treatment: the game splits the text into tokens and builds every note, and FST reads the
+same facts straight from the text. The rules were worked out with hundreds of test charts and then
+checked against the game's own results for every `.mid` and `.chart` chart in a 31,000-chart
+library, with no differences. Anything unusual goes to the game's code: a malformed or oddly
+laid-out file, lyrics on the edge of a vocal phrase, a vocal track that could make the game list
+the song under "lyrics without matching vocal notes" in `badsongs.txt`, or a `.chart` that isn't
+plain UTF-8 text.
+For each of the two kinds, the first 200 charts are read both ways and compared, and any
+difference switches FST's reading of that kind off until the game restarts. FST remembers in
+`FST.midcheck` how many have matched, so the check carries over between sessions and small F9
+rescans don't redo it; after that, one chart in 64 is still compared. A difference also resets
+the count, and a new FST version starts it over.
 
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
 background thread. FST only uses a precomputed result after checking the bytes are identical. The
@@ -286,7 +301,7 @@ made the scan three times slower.
 - **Frame cap:** only changes the frame limit while the game is in the background, and never
   saves it to your settings.
 - **While playing:** the object and text shortcuts are also used when the game loads a chart to
-  play. They do the same thing as the game's code. FST's own `.mid` reading is only used by the
+  play. They do the same thing as the game's code. FST's own `.mid` and `.chart` reading is only used by the
   scan; charts you play are always read by the game.
 
 FST isn't made by or connected to the Clone Hero team. If something seems wrong, delete the dll
@@ -318,8 +333,8 @@ path at the top of `build.bat`.
 
 ### Where things are
 
-- `midscan.h`: reads the facts the scan keeps from a `.mid` chart (see Reading .mid charts),
-  with the rules it follows written at the top
+- `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
+  (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
   bytes it expects to find there, and a comment on what the original code does
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
