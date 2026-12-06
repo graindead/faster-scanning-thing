@@ -9,6 +9,11 @@
   with this version, later sessions skip straight to FST's reader. One `.mid` chart in 64 is
   still compared, and any difference resets the count and switches FST's reader off until the
   game restarts.
+- **Startup no longer lists the whole Songs folder for a few file checks.** When the game loaded
+  its song cache at startup and checked even a handful of song files, FST listed every song
+  folder first (about half a second on a 31,000-chart library) to answer them. It now asks
+  Windows directly until 500 files have been checked. Loading the cache at startup went from
+  1.2 s to 0.7 s with a cache that needed 71 such checks.
 
 ## v1.7.2
 

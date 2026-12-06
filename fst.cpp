@@ -671,6 +671,11 @@ static void snap_free() { delete g_snap.exchange(nullptr); }
 
 static thread_local bool t_snapWanted = false;
 static thread_local bool t_inCacheLoad = false;
+// The snapshot (listing every song folder) takes about half a second on a big library,
+// so it is only taken once a load has asked about kSnapMinChecks files under the song
+// roots; a startup load that checks a handful of songs asks Windows directly.
+static constexpr int kSnapMinChecks = 500;
+static thread_local int t_preSnapChecks = 0;
 static Snapshot* build_snapshot();
 
 // The snapshot, if it belongs to this thread's scan (taken now if this scan wants one and has none yet).
@@ -813,6 +818,7 @@ static Snapshot* build_snapshot() {
 static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
     snap_free();
     t_snapWanted = g_snapEnabled;  // a scan may follow; the snapshot is taken when first needed
+    t_preSnapChecks = 0;
     uint64_t h0 = g_snapAttrHits, d0 = g_dirListHits;
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
     struct Guard { ~Guard() { t_inCacheLoad = false; } } guard;
@@ -842,6 +848,7 @@ static bool under_song_root(Il2CppString* path) {
 static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data) {
     if (g_snapAttrOff || !path || !data || path->length <= 0) return false;
     if (t_snapWanted && !under_song_root(path)) return false;  // don't take the snapshot for files outside the Songs folders
+    if (t_snapWanted && !g_snap.load(std::memory_order_acquire) && ++t_preSnapChecks <= kSnapMinChecks) return false;
     Snapshot* sn = my_snap();
     if (!sn) return false;
     std::u16string key = dir_key(path->chars, (size_t)path->length);
