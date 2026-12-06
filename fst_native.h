@@ -137,9 +137,14 @@ static void mid_check_load() {
     if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
     FILE* f = _wfopen(g_midCheckPath, L"r");
     if (!f) return;
-    char ver[32] = {}; int m = 0, c = 0, w = 0;
-    bool ok = fscanf(f, "FST %31s .mid self-check %d .chart self-check %d folder walk %d", ver, &m, &c, &w) >= 3 && !strcmp(ver, kVersion) && m >= 0 && c >= 0;
+    char line[256] = {};
+    bool read = fgets(line, sizeof line, f) != nullptr;
     fclose(f);
+    // "FST <version> .mid self-check <n> .chart self-check <n> folder walk <0|1>"
+    std::string prefix = std::string("FST ") + kVersion + " ";
+    int m = 0, c = 0, w = 0;
+    bool ok = read && std::string_view(line).substr(0, prefix.size()) == prefix &&
+              sscanf(line + prefix.size(), ".mid self-check %d .chart self-check %d folder walk %d", &m, &c, &w) >= 2 && m >= 0 && c >= 0;
     if (!ok) return;
     g_walkPassed = w == 1; g_walkSaved = w == 1;
     if (w == 1) logf("folder walk: self-check already passed with this version (FST.midcheck)");
