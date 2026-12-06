@@ -246,9 +246,9 @@ same treatment: the game splits the text into tokens and builds every note, and 
 same facts straight from the text. The rules were worked out with hundreds of test charts and then
 checked against the game's own results for every `.mid` and `.chart` chart in a 31,000-chart
 library, with no differences. Anything unusual goes to the game's code: a malformed or oddly
-laid-out file, lyrics on the edge of a vocal phrase, a vocal track that could make the game list
-the song under "lyrics without matching vocal notes" in `badsongs.txt`, or a `.chart` that isn't
-plain UTF-8 text.
+laid-out file, lyrics on the edge of a vocal phrase, or a `.chart` that isn't plain UTF-8 text.
+Songs the game lists under "lyrics that do not have matching vocal note events" in
+`badsongs.txt` get the same entry from FST.
 For each of the two kinds, the first 200 charts are read both ways and compared, and any
 difference switches FST's reading of that kind off until the game restarts. FST remembers in
 `FST.midcheck` how many have matched, so the check carries over between sessions and small F9

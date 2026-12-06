@@ -13,6 +13,12 @@
   its own setting: `FST_CHARTSCAN=0` turns it off, and `FST_CHARTSCAN=check` compares every
   chart.
 - `FST.log` notes how many `.chart` charts FST read, checked and left to the game.
+- **`.mid` charts with vocals the game warns about are read by FST too.** Songs whose vocal track
+  gets "lyrics that do not have matching vocal note events" in `badsongs.txt` (about 230 on the
+  test library) were always left to the game; FST now works that warning out itself and adds the
+  song to the list the same way. The rule was also tightened: a lyric written before its note on
+  the same tick doesn't count as matched, which the old rule got wrong (no song in the test
+  library had that, and the self-check would have caught it).
 
 ## v1.7.3
 

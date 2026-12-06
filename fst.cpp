@@ -2144,7 +2144,7 @@ struct NativeStep {
     bool checkAll, envOff;
     std::atomic<bool> off{false};
     std::atomic<int> checked{0}, saved{-1};
-    std::atomic<uint64_t> seen{0}, native{0}, game{0}, unsure{0}, dup{0};
+    std::atomic<uint64_t> seen{0}, native{0}, game{0}, unsure{0}, dup{0}, warned{0};
     NativeStep(const char* n, const wchar_t* var) : name(n) {
         wchar_t v[8] = {};
         bool set = GetEnvironmentVariableW(var, v, 8) != 0;
@@ -2224,7 +2224,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     if (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length) return orig_ChartStep(scanner, song, mi);
     const uint8_t* bytes = (const uint8_t*)got->arr + kArrayData;
     midscan::Result r = isMid ? midscan::scan(bytes, (size_t)got->count) : chartscan::scan(bytes, (size_t)got->count);
-    if (!r.ok || (r.hasVocals && !r.vocalsClean)) { k.unsure++; return orig_ChartStep(scanner, song, mi); }
+    if (!r.ok || (r.hasVocals && !r.vocalsClean && !r.vocalsWarn)) { k.unsure++; return orig_ChartStep(scanner, song, mi); }
     uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
 
     bool ready = *(volatile uint8_t*)(g_base + RVA_ChartStepInit1) && *(volatile uint8_t*)(g_base + RVA_ChartStepInit2);
@@ -2238,7 +2238,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         uint64_t gameTracks = at<uint64_t>(song, kSeTracks);
         bool gameLyrics = at<uint8_t>(song, kSeLyrics) != 0;
         bool warned = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn)) != warn0;
-        if (gameTracks != tracks || gameLyrics != r.lyrics || warned || (tracks == 0 && res)) {
+        if (gameTracks != tracks || gameLyrics != r.lyrics || warned != r.vocalsWarn || (tracks == 0 && res)) {
             if (!k.off.exchange(true)) {
                 k.checked = 0; mid_check_save();
                 logf("native %s step self-check FAILED: game tracks %016llx lyrics %d warned %d result %d, FST %016llx lyrics %d; the game handles %s charts itself from now on",
@@ -2251,9 +2251,15 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     }
 
     // Native step: the same writes the game's step makes, in the same order.
+    void* addMI = *(void**)(g_base + RVA_ListStringAddMI);
+    if (r.vocalsWarn) {  // "lyrics that do not have matching vocal note events" (badsongs.txt)
+        Il2CppObject* list = at<Il2CppObject*>(scanner, kScVocalsWarn);
+        if (!list) return orig_ChartStep(scanner, song, mi);  // the game would throw here; let it
+        game_ListAdd(list, at<Il2CppObject*>(song, kSeFolder), addMI);
+        k.warned++;
+    }
     *(uint64_t*)((uint8_t*)song + kSeTracks) = tracks;
     *(uint8_t*)((uint8_t*)song + kSeLyrics) = r.lyrics;
-    void* addMI = *(void**)(g_base + RVA_ListStringAddMI);
     if (tracks == 0) {
         Il2CppObject* list = at<Il2CppObject*>(scanner, kScNoInstruments);
         if (!list) return orig_ChartStep(scanner, song, mi);  // the game would throw here; let it
@@ -2288,7 +2294,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     ULONGLONG t0 = GetTickCount64();
     struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
     uint64_t sl0 = g_snapListHits;
-    uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup};
+    uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup}, w0[2] = {g_mid.warned, g_chart.warned};
     t_inScanLoop = true;
     orig_ScanLoop(self, mi);
     if (orig_ChartStep) mid_check_save();
@@ -2297,8 +2303,8 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
         for (int i = 0; i < 2; i++) {
             NativeStep& k = *ks[i];
             if (k.envOff) continue;
-            logf("native %s step: %llu charts native (%llu duplicates reported), %llu run by the game for the self-check, %llu left to the game (%s)%s", k.name,
-                 (unsigned long long)(k.native - n0[i]), (unsigned long long)(k.dup - d0[i]), (unsigned long long)(k.game - ga0[i]), (unsigned long long)(k.unsure - u0[i]),
+            logf("native %s step: %llu charts native (%llu duplicates, %llu vocals warnings reported), %llu run by the game for the self-check, %llu left to the game (%s)%s", k.name,
+                 (unsigned long long)(k.native - n0[i]), (unsigned long long)(k.dup - d0[i]), (unsigned long long)(k.warned - w0[i]), (unsigned long long)(k.game - ga0[i]), (unsigned long long)(k.unsure - u0[i]),
                  i == 0 ? "unusual file or vocals" : "unusual file", k.off ? "; native path is OFF" : "");
         }
     }

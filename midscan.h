@@ -21,7 +21,9 @@
 //     [base-2, base+6] with base = 60, 72, 84, 96.
 //   - Drums are pro if the drum track has any tom marker (110-112) or any
 //     lane-5 note (65, 77, 89, 101); the flag covers every drum difficulty.
-//   - Vocals never make a difficulty present. On the first PART VOCALS track,
+//   - Vocals never make a difficulty present. The "lyrics without matching vocal notes"
+//     warning and the lyrics flag of warned songs: see the comments in scan().
+//     On the first PART VOCALS track,
 //     lyrics = true when a lyric (FF 05) or non-bracket text (FF 01) event is
 //     strictly inside a phrase (note 105); false when the track has no lyric/text
 //     events, no note 104 and no phrase 106. Anything else falls back (a lyric on
@@ -44,8 +46,12 @@ struct Result {
     bool drumsPro = false;    // tom marker or lane-5 note in the drum track
     bool lyrics = false;
     bool hasVocals = false;   // a PART VOCALS track was used
-    bool vocalsClean = false; // vocals: a lyric sits on a pitched note (36-84) strictly inside a phrase,
-                              // so the game's "lyrics without matching vocal notes" warning is not raised
+    bool vocalsClean = false; // vocals: a lyric/text event comes after the first phrase and the first pitched
+                              // note (36-84), so "lyrics without matching vocal notes" is not raised
+    bool vocalsWarn = false;  // vocals: the game will list the song under that warning (see scan())
+    // vocals details (diagnostics for the offline checker)
+    int vocPhrases = 0, vocPitched = 0, vocLyrics = 0;
+    bool vocPitchInPhrase = false;
 };
 
 // tracksAvailable as the game caches it (SongEntry+0x20), given the song.ini flags.
@@ -106,6 +112,11 @@ struct TrackInfo {
     bool anyText = false;              // any lyric (FF 05) or text (FF 01) event at all
     bool unsure = false;               // phrase 106, note 104, or only bracketed text inside a phrase
     bool matchedLyric = false;         // a lyric on the same tick as a pitched note-on, strictly inside a phrase
+    int nPhr = 0, nPitch = 0, nLyrPlain = 0;
+    bool sawPhraseOn = false, sawPitchOn = false;
+    bool textAfterBoth = false;        // a lyric/text event after the first phrase note-on and the first
+                                       // pitched note-on, in file order: the game doesn't warn then
+    bool pitchInPhrase = false;        // a pitched note-on strictly inside a phrase
 };
 
 inline const char* walk(const uint8_t* p, const uint8_t* end, bool collect, TrackInfo& ti) {
@@ -149,6 +160,8 @@ inline const char* walk(const uint8_t* p, const uint8_t* end, bool collect, Trac
             bool on = kind == 0x90 && d2 > 0, off = kind == 0x80 || (kind == 0x90 && d2 == 0);
             if (on) {
                 if (open[ch][d1] < 0xFFFF) open[ch][d1]++;
+                if (d1 == 105) ti.sawPhraseOn = true;
+                if (d1 >= 36 && d1 <= 84) ti.sawPitchOn = true;
                 if (d1 == 105 && open105++ == 0) openTick105 = tick;
                 if (d1 == 106 || d1 == 104) ti.unsure = true;
                 if (d1 >= 36 && d1 <= 84) {  // recorded for every track; only used for vocals
@@ -178,6 +191,7 @@ inline const char* walk(const uint8_t* p, const uint8_t* end, bool collect, Trac
                 lyrBracketText[nLyr] = type == 0x01 && len > 0 && r.p[0] == '[';
                 lyr[nLyr++] = tick;
                 ti.anyText = true;
+                if (ti.sawPhraseOn && ti.sawPitchOn) ti.textAfterBoth = true;
             }
             r.p += len;
         } else if (b == 0xF0 || b == 0xF7) {
@@ -193,6 +207,14 @@ inline const char* walk(const uint8_t* p, const uint8_t* end, bool collect, Trac
         int inst = instrument_of(lastName, lastNameLen);
         if (inst == -2) { ti.nameBad = true; inst = kNone; }
         ti.inst = inst;
+    }
+    if (collect) {
+        if (open105) ti.unsure = true;  // a phrase that never ends
+        ti.nPhr = nPhr; ti.nPitch = nPitch;
+        for (int i = 0; i < nLyr; i++) if (!lyrBracketText[i]) ti.nLyrPlain++;
+        for (int j = 0; j < nPhr && !ti.pitchInPhrase; j++)
+            for (int k = 0; k < nPitch && pitchOn[k] < phrE[j]; k++)
+                if (pitchOn[k] > phrS[j]) { ti.pitchInPhrase = true; break; }
     }
     if (collect && nLyr && nPhr) {
         for (int i = 0; i < nLyr; i++)
@@ -246,7 +268,24 @@ inline Result scan(const uint8_t* data, size_t size) {
             res.hasVocals = true;
             // Only the clear cases are decided here (checked against the user's library):
             // a lyric strictly inside a phrase -> lyrics; no text, no 104/106 at all -> no lyrics.
-            res.vocalsClean = full.matchedLyric;
+            // The warning, from test charts run with FST's readers off (rounds 1-8) and a full
+            // library scan: the game doesn't warn when some lyric/text event (any text) comes after
+            // both the first phrase note-on (105) and the first pitched note-on (36-84, velocity > 0)
+            // in file order; a lyric written before its note on the same tick doesn't count.
+            res.vocalsClean = full.textAfterBoth;
+            // Otherwise it warns. Tracks with phrase 106, note 104, a phrase that never ends or a
+            // bracketed text inside a phrase fall back to the game.
+            res.vocalsWarn = !res.vocalsClean && !full.unsure;
+            if (res.vocalsWarn) {
+                // Warned songs are re-read by the game's "non validated" parser, whose lyrics flag
+                // is: a phrase (105) and no completed pitched note (test charts v6-*, mv-*).
+                bool completedPitched = false;
+                for (int n = 36; n <= 84; n++) if (full.notes[n >> 6] >> (n & 63) & 1) { completedPitched = true; break; }
+                res.lyrics = full.nPhr > 0 && !completedPitched;
+                res.vocPhrases = full.nPhr; res.vocPitched = full.nPitch; res.vocLyrics = full.nLyrPlain;
+                continue;
+            }
+            res.vocPhrases = full.nPhr; res.vocPitched = full.nPitch; res.vocLyrics = full.nLyrPlain; res.vocPitchInPhrase = full.pitchInPhrase;
             if (full.lyricInPhrase) res.lyrics = true;
             else if (!full.anyText && !full.unsure) res.lyrics = false;
             else return fail("vocals: lyrics not clear-cut");
