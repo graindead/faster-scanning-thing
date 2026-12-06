@@ -107,8 +107,18 @@ every song and walks the whole Songs folder. From pressing F9 to the end of the 
 | FST v1.5.0, first rescan in a session | 3.9 s |
 | FST v1.5.0, after that | about 2.8 s |
 
-The first rescan of a session is slower because FST compares its folder walk with the game's own
-once. Both give the same song cache.
+The first rescan of a session was slower because FST compared its folder walk with the game's
+own once. Since v1.7.5 that check is kept in `FST.midcheck` and runs once per FST version. Both
+give the same song cache.
+
+Measured again with v1.7.5 on 6 December 2026, in the test copy, each rescan starting from the
+same song cache. By then the library had about 780 folders the game doesn't keep in its cache
+(mostly duplicate charts), and it reads those again on every rescan:
+
+| | F9 rescan | Scan loop only |
+|---|---|---|
+| FST v1.7.5 before reading ahead on rescans | 3.8 s | 1.5 s |
+| FST v1.7.5 | 3.6 s | 1.2–1.3 s |
 
 In an online lobby, F9 rescans and then sends your updated song list to the server the same way
 the game does when you join, so the shared song list updates without rejoining. If the rescan
@@ -346,7 +356,10 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does
+  bytes it expects to find there, and a comment on what the original code does. Three large parts
+  are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
+  the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
+  song-list upload) and `fst_native.h` (native MD5 and the native chart step)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)

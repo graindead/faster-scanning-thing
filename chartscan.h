@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <string>
 #include "midscan.h"
 
 namespace chartscan {
@@ -47,7 +48,7 @@ inline bool next_line(const char*& p, const char* end, Line& l) {
 }
 
 inline bool eq(const Line& l, const char* lit) {
-    size_t n = strlen(lit);
+    size_t n = std::char_traits<char>::length(lit);
     return (size_t)(l.e - l.p) == n && memcmp(l.p, lit, n) == 0;
 }
 
@@ -74,10 +75,10 @@ inline int instrument_of(const char* p, size_t n, int& diff) {
         {"GHLRhythm", midscan::kGhlRhythm, false}, {"GHLCoop", midscan::kGhlCoop, false},
         {"GHLKeys", midscan::kGhlKeys, false}};
     for (int d = 0; d < 4; d++) {
-        size_t dl = strlen(diffs[d]);
+        size_t dl = std::char_traits<char>::length(diffs[d]);
         if (n <= dl || memcmp(p, diffs[d], dl) != 0) continue;
         for (auto& i : insts) {
-            size_t il = strlen(i.name);
+            size_t il = std::char_traits<char>::length(i.name);
             if (n - dl == il && memcmp(p + dl, i.name, il) == 0) { diff = d; return i.inst; }
         }
     }
