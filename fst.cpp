@@ -473,7 +473,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
         ask.reserve(hint ? 4096 : paths.size());
         size_t fromSnap = 0;
         for (size_t j = 0; j < paths.size(); j++) {
-            if (hint) {
+            if (hint && paths[j].size() < MAX_PATH) {  // longer paths: whatever the game's own lookup does
                 std::u16string k = attr_key(paths[j].data(), paths[j].size());
                 size_t slash = k.rfind(u'\\');
                 if (slash != std::u16string::npos && hint->unchanged.count(k.substr(0, slash))) {
@@ -491,7 +491,8 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
                 int c = ++g_writeHintChecked;
                 WIN32_FILE_ATTRIBUTE_DATA real;
                 const WIN32_FILE_ATTRIBUTE_DATA& m = data[j];
-                bool same = GetFileAttributesExW((LPCWSTR)paths[j].c_str(), GetFileExInfoStandard, &real) &&
+                std::u16string op = os_path(paths[j]);  // long-path form: some song paths are longer than MAX_PATH
+                bool same = GetFileAttributesExW((LPCWSTR)op.c_str(), GetFileExInfoStandard, &real) &&
                             real.dwFileAttributes == m.dwFileAttributes && real.nFileSizeHigh == m.nFileSizeHigh &&
                             real.nFileSizeLow == m.nFileSizeLow &&
                             memcmp(&real.ftLastWriteTime, &m.ftLastWriteTime, sizeof(FILETIME)) == 0 &&

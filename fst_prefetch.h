@@ -613,7 +613,8 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
 // lowercases the folder's path and asks MonoIO.Exists (via 0x55c20); the answer only picks
 // whether the lowercased or the original path goes into the folder set. FST answers "yes"
 // for folders in the snapshot; anything else goes to the OS. The first 300 answers are
-// compared with the OS; any difference switches this off for the session.
+// compared with the game's own answer; any difference switches this off for the session.
+// Paths of MAX_PATH characters or more always go to the game (see below).
 static constexpr uintptr_t RVA_MonoIOExists = 0x1963490;  // bool (ReadOnlySpan<char>*, MonoIOError*, MI*)
 static const uint8_t kMonoIOExistsPrologue[6] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57};
 struct CharSpan { const char16_t* p; int32_t len; };
@@ -626,7 +627,9 @@ static bool hk_MonoIOExists(CharSpan* s, int32_t* err, void* mi) {
     if (!t_inCollect || g_existsOff || !s || !s->p || s->len <= 0) return orig_MonoIOExists(s, err, mi);
     size_t n = (size_t)s->len;
     while (n && s->p[n - 1] == 0) n--;
-    Snapshot* sn = n ? my_snap() : nullptr;
+    // The game asks Windows with the plain path, which fails at MAX_PATH and beyond even for
+    // folders that exist; the snapshot lists those too, so leave them to the game.
+    Snapshot* sn = n && n < MAX_PATH ? my_snap() : nullptr;
     if (sn) {
         std::u16string key = dir_key(s->p, n);
         if (sn->dirs.count(key) || sn->subdirs.count(key)) {
