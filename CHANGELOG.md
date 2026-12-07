@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.8.0
+
+- **Songs with long paths load.** Clone Hero can't open files whose path is 260 characters or
+  more, so songs deep in packs with long folder names end up in `badsongs.txt` as having no valid
+  metadata file. FST now marks the game as able to handle long paths when it loads, so Windows
+  lets every part of the game open them: the scan, audio, album art and video. This needs
+  Windows' own long paths setting (`LongPathsEnabled`, "Enable Win32 long paths") to be on; FST
+  doesn't change it, and `FST.log` says whether it is. On a 31,000-chart library, 15 songs with
+  paths of 250 to 277 characters were added; every other song in the song cache stayed the same.
+  `FST_LONGPATHS=0` turns it off.
+
 ## v1.7.6
 
 - **Faster rescans.** On a 31,000-chart library an F9 rescan went from 3.6 s to 2.5 s, with the

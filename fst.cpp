@@ -49,7 +49,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "1.7.6";
+static const char* kVersion = "1.8.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -1043,6 +1043,24 @@ static DWORD WINAPI init_thread(void*) {
     return 0;
 }
 
+// ---------------------------------------------------------------- long paths
+// Clone Hero's executable doesn't declare itself long-path aware, so Windows refuses paths of
+// MAX_PATH (260) characters or more everywhere in the game (song.ini, charts, audio, art) and
+// such songs end up in badsongs.txt. Windows records that declaration in the process's PEB
+// (BitField at +0x03, bit 7: IsLongPathAwareProcess); FST sets it when it loads, before the
+// game touches any song files. It only has an effect when Windows' own "Enable Win32 long
+// paths" setting is on (LongPathsEnabled); FST doesn't change that setting.
+// FST_LONGPATHS=0 turns this off.
+static void enable_long_paths() {
+    wchar_t v[4];
+    if (GetEnvironmentVariableW(L"FST_LONGPATHS", v, 4) && v[0] == L'0') { logf("long paths: off (FST_LONGPATHS=0)"); return; }
+    auto* peb = (uint8_t*)__readgsqword(0x60);
+    peb[3] |= 0x80;
+    auto enabled = (BOOLEAN (NTAPI*)())GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAreLongPathsEnabled");
+    if (enabled && enabled()) logf("long paths: on");
+    else logf("long paths: Windows' \"Enable Win32 long paths\" setting is off, so songs with paths of 260+ characters still won't load");
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
@@ -1056,6 +1074,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         if (wchar_t* slash = wcsrchr(g_midCheckPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_midCheckPath), L"FST.midcheck");
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
+        enable_long_paths();
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;

@@ -20,6 +20,8 @@ What it changes:
 - When you join a server, your song list is sent to it all at once instead of over about 600
   frames: the server had answered for it in 0.5–1.4 s instead of about 20 s.
 - While the game is in the background, it's capped at 60 fps.
+- Songs whose files have paths of 260 characters or more load, if Windows' long paths setting
+  is on (see [Long paths](#long-paths)). Without FST the game lists them in `badsongs.txt`.
 
 Everything else in the game is left alone.
 
@@ -160,6 +162,23 @@ FST caps the game at 60 fps while it isn't the active window (menus, song select
 menu, which is where you end up after alt-tabbing out of a song). When you switch back, it
 restores the game's own frame settings. Nothing is saved to your settings.
 
+## Long paths
+
+Windows limits paths to 260 characters unless a program says it can handle longer ones, and Clone
+Hero doesn't. Songs deep in a pack, with long folder names, can go past that: the game can't open
+their `song.ini` or chart, and lists them in `badsongs.txt` as having no valid metadata file. On a
+31,000-chart library that was 15 songs, with paths of 250 to 277 characters.
+
+When it loads, FST marks the game as able to handle long paths, the same as a program that says so
+itself. Windows then lets every part of the game (scanning, audio, album art, video) open those
+files, but only if its own long paths setting is on: the registry value `LongPathsEnabled` under
+`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem` set to `1` (Group Policy calls
+it "Enable Win32 long paths"). FST doesn't change that setting. `FST.log` says `long paths: on`
+when it works, or that the setting is off.
+
+This is the one thing in FST that changes the scan's results: those songs are added to the song
+cache like any other. Every other song stays the same. `FST_LONGPATHS=0` turns it off.
+
 ## Settings
 
 Everything is on by default. To change something, set one of these environment variables before
@@ -173,6 +192,7 @@ starting the game:
 | `FST_MIDSCAN` | on | `0` turns off FST's own reading of `.mid` charts; `check` reads every chart both ways and compares (slower, for testing) |
 | `FST_CHARTSCAN` | on | the same for `.chart` charts |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
+| `FST_LONGPATHS` | on | `0` turns off long path support (see [Long paths](#long-paths)) |
 
 ## Game version
 
@@ -274,7 +294,8 @@ made the scan three times slower.
 - **Your songs:** FST never writes to your Songs folder. Clone Hero itself still adds
   `song_length` to a `song.ini` that doesn't have one, as it always does.
 - **Same results:** each test scan's `songcache.bin` was compared byte for byte with one from the
-  unmodded game, and the Songs folder was compared before and after.
+  unmodded game, and the Songs folder was compared before and after. With long paths on (and
+  Windows' setting on), songs with very long paths are added; nothing else changes.
 - **Patching:** FST checks the game build and the exact bytes at every place it changes before
   touching anything. If something doesn't match, that part switches itself off, and each shortcut
   falls back to the game's own code if anything looks unusual.
