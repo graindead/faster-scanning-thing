@@ -295,6 +295,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
                  i == 0 ? "unusual file or vocals" : "unusual file", k.off ? "; native path is OFF" : "");
         }
     }
+    logf("song entry attribute checks answered from the snapshot: %llu", (unsigned long long)g_getAttrsHits.exchange(0));
     logf("full scan loop: %.1f s, pooled objects made fast %llu, via Activator %llu, non-empty pool lookups %llu, native MD5 %llu",
          (GetTickCount64() - t0) / 1000.0, (unsigned long long)(g_fast - f0), (unsigned long long)(g_slow - s0),
          (unsigned long long)(g_poolNonEmpty - p0), (unsigned long long)(g_md5Fast - m0));

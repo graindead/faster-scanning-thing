@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.9.0
+
+- **Full scans about 4 s faster.** On a 31,000-chart library a full scan went from 16.9 s to
+  12.7 s from starting the game (from the start of the scan itself, about 8 s), with the same
+  `songcache.bin`:
+  - For every song the scan adds, the game asks Windows whether its folder is a folder. FST now
+    answers from the folder listing it takes when a scan starts. The scan loop went from 10.9 s
+    to about 7.7 s.
+  - When writing the song cache, FST now takes file times from that listing on full scans too,
+    not only for songs taken from the cache. The only files a scan changes are the `song.ini`
+    files the game writes `song_length` into; FST notes those and asks Windows about them. That
+    step went from 0.7 s to 0.12 s.
+- Both check their first 300 answers per game session against the game or Windows, and any
+  difference turns them off until the game restarts.
+
 ## v1.8.0
 
 - **Songs with long paths load.** Clone Hero can't open files whose path is 260 characters or

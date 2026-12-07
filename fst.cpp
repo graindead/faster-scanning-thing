@@ -49,7 +49,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "1.8.0";
+static const char* kVersion = "1.9.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -476,7 +476,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
             if (hint && paths[j].size() < MAX_PATH) {  // longer paths: whatever the game's own lookup does
                 std::u16string k = attr_key(paths[j].data(), paths[j].size());
                 size_t slash = k.rfind(u'\\');
-                if (slash != std::u16string::npos && hint->unchanged.count(k.substr(0, slash))) {
+                if (slash != std::u16string::npos && hint->qualifies(k.substr(0, slash))) {
                     auto it = hint->files.find(k);
                     if (it != hint->files.end()) { data[j] = it->second; ok[j] = 2; fromSnap++; continue; }
                 }
@@ -884,6 +884,13 @@ static DWORD WINAPI init_thread(void*) {
         orig_ReadAllText = (ReadTextFn)hook_prologue(nearMem, rat, sizeof kReadAllTextPrologue, (void*)hk_ReadAllText);
         orig_ReadAllBytes = (ReadBytesFn)hook_prologue(nearMem, rab, sizeof kReadAllBytesPrologue, (void*)hk_ReadAllBytes);
         logf("patched file reads for prefetch");
+        uint8_t* wi = (uint8_t*)(g_base + RVA_WriteIni);
+        if (memcmp(wi, kWriteIniPrologue, sizeof kWriteIniPrologue) == 0) {
+            orig_WriteIni = (WriteIniFn)hook_prologue(nearMem, wi, sizeof kWriteIniPrologue, (void*)hk_WriteIni);
+            logf("patched song.ini write-back (to know which folders a scan writes to)");
+        } else {
+            logf("song.ini write-back code is not what FST expects; cache-write times only for songs from the cache");
+        }
         uint8_t* ef = (uint8_t*)(g_base + RVA_EnumerateFiles);
         p_string_new_utf16 = (decltype(p_string_new_utf16))GetProcAddress(ga, "il2cpp_string_new_utf16");
         p_wbarrier_arr = (decltype(p_wbarrier_arr))GetProcAddress(ga, "il2cpp_gc_wbarrier_set_field");
@@ -907,6 +914,13 @@ static DWORD WINAPI init_thread(void*) {
                         logf("patched folder-collection exists checks");
                     } else {
                         logf("exists-check code is not what FST expects; off");
+                    }
+                    uint8_t* ga2 = (uint8_t*)(g_base + RVA_FileGetAttributes);
+                    if (memcmp(ga2, kFileGetAttributesPrologue, sizeof kFileGetAttributesPrologue) == 0) {
+                        orig_FileGetAttributes = (GetAttrsFn)hook_prologue(nearMem, ga2, sizeof kFileGetAttributesPrologue, (void*)hk_FileGetAttributes);
+                        logf("patched song entry attribute checks");
+                    } else {
+                        logf("attribute-check code is not what FST expects; off");
                     }
                 } else {
                     logf("FileInfo listing code is not what FST expects; off");

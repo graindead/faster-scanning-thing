@@ -360,11 +360,37 @@ static void snap_free() { delete g_snap.exchange(nullptr); }
 // song.ini and chart (about 64,000 on a 31,000-chart library). For folders the game took
 // from the song cache, it didn't read or write anything during the scan, so the snapshot
 // taken when the scan started already has those times. The rest are asked of the OS.
+// When the game's song.ini write-back (WriteIni, 0x31da20, the only place a scan writes into
+// song folders) is hooked, every folder it didn't write to during the scan qualifies, so full
+// scans benefit too; if that hook isn't in place, only folders taken from the cache do. Times
+// from the start of the scan are also the safe choice for a file another program changes
+// during the scan: the next scan sees the newer time and reads that song again.
 struct WriteHint {
     std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> files;  // dir_key of the file path
     std::unordered_set<std::u16string> unchanged;                          // dir_key of folders taken from the cache
+    std::unordered_set<std::u16string> written;                            // dir_key of folders WriteIni wrote to
+    bool allButWritten = false;                                            // qualify every folder not in `written`
     ULONGLONG at = 0;
+    bool qualifies(const std::u16string& folder) const {
+        return allButWritten ? !written.count(folder) : unchanged.count(folder) != 0;
+    }
 };
+static constexpr uintptr_t RVA_WriteIni = 0x31da20;  // void (SongEntry*, bool create, bool, MI*)
+static const uint8_t kWriteIniPrologue[10] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x20};
+using WriteIniFn = void (*)(Il2CppObject*, bool, bool, void*);
+static WriteIniFn orig_WriteIni;
+static std::mutex g_writtenMu;
+static std::unordered_set<std::u16string> g_written;  // folders WriteIni wrote to since the last cache write
+
+static void hk_WriteIni(Il2CppObject* song, bool a, bool b, void* mi) {
+    if (song) {
+        if (Il2CppString* f = at<Il2CppString*>(song, kSongEntryFolder); f && f->length > 0) {
+            std::lock_guard<std::mutex> lk(g_writtenMu);
+            g_written.insert(dir_key(f->chars, (size_t)f->length));
+        }
+    }
+    orig_WriteIni(song, a, b, mi);
+}
 static std::atomic<WriteHint*> g_writeHint{nullptr};
 static std::atomic<int> g_writeHintChecked{0};
 static std::atomic<bool> g_writeHintOff{false};
@@ -374,10 +400,18 @@ static void keep_for_write() {
     Snapshot* sn = g_snap.load(std::memory_order_acquire);
     std::unordered_set<std::u16string> unchanged = std::move(g_unchangedFolders);
     g_unchangedFolders.clear();
-    if (g_writeHintOff || g_snapAttrOff || !sn || sn->thread != GetCurrentThreadId() || !sn->complete || unchanged.empty()) return;
+    bool allButWritten = orig_WriteIni != nullptr;
+    if (g_writeHintOff || g_snapAttrOff || !sn || sn->thread != GetCurrentThreadId() || !sn->complete || (!allButWritten && unchanged.empty())) return;
     auto* h = new WriteHint();
     h->files = std::move(sn->files);
     h->unchanged = std::move(unchanged);
+    h->allButWritten = allButWritten;
+    {
+        std::lock_guard<std::mutex> lk(g_writtenMu);
+        h->written = std::move(g_written);
+        g_written.clear();
+    }
+    if (!h->written.empty()) logf("song.ini written back by this scan in %zu folders (their times are asked of Windows)", h->written.size());
     h->at = GetTickCount64();
     g_writeHint.store(h, std::memory_order_release);
 }
@@ -607,6 +641,53 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
     *data = it->second;
     g_snapAttrHits++;
     return true;
+}
+
+// Each new SongEntry (ctor 0x326e70) calls File.GetAttributes on its folder (or .sng file)
+// and only looks at the directory bit. During the scan loop FST answers from the snapshot:
+// files from its file list, folders as their parent listed them (attributes, unlike a
+// folder's times, are current there). Only plain absolute paths of under MAX_PATH
+// characters; anything else, or anything not in the snapshot, goes to the game. The first
+// 300 answers are compared with the game's own; any difference switches this off.
+static constexpr uintptr_t RVA_FileGetAttributes = 0x1b28690;  // FileAttributes (string path, MI*)
+static const uint8_t kFileGetAttributesPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
+using GetAttrsFn = int32_t (*)(Il2CppString*, void*);
+static GetAttrsFn orig_FileGetAttributes;
+static std::atomic<int> g_getAttrsChecked{0};
+static std::atomic<bool> g_getAttrsOff{false};
+static std::atomic<uint64_t> g_getAttrsHits{0};
+
+static bool plain_abs_path(const char16_t* p, size_t n) {
+    if (n < 4 || n >= MAX_PATH || p[1] != u':' || (p[2] != u'\\' && p[2] != u'/')) return false;
+    if (p[n - 1] == u'\\' || p[n - 1] == u'/') return false;  // a trailing separator means something else to Windows
+    for (size_t i = 0; i + 1 < n; i++)
+        if ((p[i] == u'\\' || p[i] == u'/') && (p[i + 1] == u'.' || p[i + 1] == u'\\' || p[i + 1] == u'/')) return false;
+    for (size_t i = 0; i < n; i++) if (p[i] < 32 || p[i] == u'"' || p[i] == u'<' || p[i] == u'>' || p[i] == u'|' || p[i] == u'?' || p[i] == u'*') return false;
+    return true;
+}
+
+static int32_t hk_FileGetAttributes(Il2CppString* path, void* mi) {
+    if (!t_inScanLoop || g_getAttrsOff || !path || !plain_abs_path(path->chars, (size_t)path->length))
+        return orig_FileGetAttributes(path, mi);
+    Snapshot* sn = my_snap();
+    if (!sn) return orig_FileGetAttributes(path, mi);
+    std::u16string key = dir_key(path->chars, (size_t)path->length);
+    DWORD attrs;
+    if (auto f = sn->files.find(key); f != sn->files.end()) attrs = f->second.dwFileAttributes;
+    else if (auto d = sn->subdirs.find(key); d != sn->subdirs.end()) attrs = d->second.dwFileAttributes;
+    else return orig_FileGetAttributes(path, mi);
+    if (g_getAttrsChecked.load() < kSnapAttrChecks) {
+        int c = ++g_getAttrsChecked;
+        int32_t real = orig_FileGetAttributes(path, mi);
+        if ((DWORD)real != attrs) {
+            g_getAttrsOff = true;
+            logf("song entry attributes self-check FAILED; the game asks Windows from now on");
+            return real;
+        }
+        if (c == kSnapAttrChecks) logf("song entry attributes self-check passed (%d paths)", kSnapAttrChecks);
+    }
+    g_getAttrsHits++;
+    return (int32_t)attrs;
 }
 
 // Folder collection (0xc5250) checks every song folder it finds: for each chart file it
