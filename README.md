@@ -6,9 +6,11 @@
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
 
-FST is an optimization mod for Clone Hero v1.1.0.6161 (64-bit Windows). It speeds up parts of
-the game that do more work than they need to, mostly around song libraries, without changing
-their results. It's a single file, `winhttp.dll`, that goes in your Clone Hero folder.
+FST is an optimization and quality-of-life mod for Clone Hero v1.1.0.6161 (64-bit Windows).
+Mostly it speeds up parts of the game that do more work than they need to, around song
+libraries, without changing their results. It also adds a few things around rescanning, and
+lets songs with very long paths load. It's a single file, `winhttp.dll`, that goes in your
+Clone Hero folder.
 
 What it changes:
 
