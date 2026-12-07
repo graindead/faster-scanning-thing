@@ -74,6 +74,10 @@ struct Prefetch {
 };
 static std::atomic<Prefetch*> g_pf{nullptr};
 static thread_local bool t_inScanLoop = false;
+static thread_local bool t_inCollect = false;  // inside the folder collection (hk_Collect)
+static std::unordered_set<std::u16string> g_unchangedFolders;  // folders taken from the song cache (pf_start; see WriteHint)
+static std::u16string dir_key(const char16_t* s, size_t n);
+static uint64_t g_existsHits = 0, g_existsAsked = 0;  // its exists checks (hk_MonoIOExists)
 static thread_local std::unique_ptr<PfFile> t_lastChart;  // chart last served to ReadAllBytes (for the MD5 compare)
 // Several workers read ahead of the scan (each takes the next folder), so the scan
 // thread finds song.ini, the chart, its MD5 and the chart reader's answer ready.
@@ -231,6 +235,8 @@ static void pf_start(Il2CppObject* scanner) {
         std::unordered_set<std::u16string> cached;
         cached.reserve(lib.size() * 2);
         for (auto& f : lib) cached.insert(pf_key(f.data(), f.size()));
+        g_unchangedFolders.clear();
+        for (auto& f : lib) g_unchangedFolders.insert(dir_key(f.data(), f.size()));
         std::vector<std::u16string> rest;
         for (auto& f : p->folders) if (!cached.count(pf_key(f.data(), f.size()))) rest.push_back(std::move(f));
         p->folders = std::move(rest);
@@ -258,10 +264,17 @@ static void pf_stop() {
 
 static void hk_Collect(Il2CppObject* self, void* mi) {
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
-    orig_Collect(self, mi);
+    {
+        struct Guard { ~Guard() { t_inCollect = false; } } guard;
+        t_inCollect = true;
+        orig_Collect(self, mi);
+    }
     QueryPerformanceCounter(&t1);
     Il2CppObject* set = at<Il2CppObject*>(self, kScannerPathSet);
-    logf("folder collection: %.2f s, %d paths", (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, set ? at<int32_t>(set, 0x20) : -1);
+    logf("folder collection: %.2f s, %d paths; folder checks answered from the snapshot %llu, asked the OS %llu",
+         (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, set ? at<int32_t>(set, 0x20) : -1,
+         (unsigned long long)g_existsHits, (unsigned long long)g_existsAsked);
+    g_existsHits = g_existsAsked = 0;
     if (t_inScanLoop && !g_pf) pf_start(self);
 }
 
@@ -342,6 +355,32 @@ static std::atomic<uint64_t> g_snapAttrHits{0}, g_snapListHits{0};
 static constexpr int kSnapAttrChecks = 300;
 
 static void snap_free() { delete g_snap.exchange(nullptr); }
+
+// For the song cache write at the end of a scan: the write looks up the times of every
+// song.ini and chart (about 64,000 on a 31,000-chart library). For folders the game took
+// from the song cache, it didn't read or write anything during the scan, so the snapshot
+// taken when the scan started already has those times. The rest are asked of the OS.
+struct WriteHint {
+    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> files;  // dir_key of the file path
+    std::unordered_set<std::u16string> unchanged;                          // dir_key of folders taken from the cache
+    ULONGLONG at = 0;
+};
+static std::atomic<WriteHint*> g_writeHint{nullptr};
+static std::atomic<int> g_writeHintChecked{0};
+static std::atomic<bool> g_writeHintOff{false};
+
+static void keep_for_write() {
+    delete g_writeHint.exchange(nullptr);
+    Snapshot* sn = g_snap.load(std::memory_order_acquire);
+    std::unordered_set<std::u16string> unchanged = std::move(g_unchangedFolders);
+    g_unchangedFolders.clear();
+    if (g_writeHintOff || g_snapAttrOff || !sn || sn->thread != GetCurrentThreadId() || !sn->complete || unchanged.empty()) return;
+    auto* h = new WriteHint();
+    h->files = std::move(sn->files);
+    h->unchanged = std::move(unchanged);
+    h->at = GetTickCount64();
+    g_writeHint.store(h, std::memory_order_release);
+}
 
 static thread_local bool t_snapWanted = false;
 static thread_local bool t_inCacheLoad = false;
@@ -568,6 +607,45 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
     *data = it->second;
     g_snapAttrHits++;
     return true;
+}
+
+// Folder collection (0xc5250) checks every song folder it finds: for each chart file it
+// lowercases the folder's path and asks MonoIO.Exists (via 0x55c20); the answer only picks
+// whether the lowercased or the original path goes into the folder set. FST answers "yes"
+// for folders in the snapshot; anything else goes to the OS. The first 300 answers are
+// compared with the OS; any difference switches this off for the session.
+static constexpr uintptr_t RVA_MonoIOExists = 0x1963490;  // bool (ReadOnlySpan<char>*, MonoIOError*, MI*)
+static const uint8_t kMonoIOExistsPrologue[6] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57};
+struct CharSpan { const char16_t* p; int32_t len; };
+using MonoExistsFn = bool (*)(CharSpan*, int32_t*, void*);
+static MonoExistsFn orig_MonoIOExists;
+static std::atomic<int> g_existsChecked{0};
+static std::atomic<bool> g_existsOff{false};
+
+static bool hk_MonoIOExists(CharSpan* s, int32_t* err, void* mi) {
+    if (!t_inCollect || g_existsOff || !s || !s->p || s->len <= 0) return orig_MonoIOExists(s, err, mi);
+    size_t n = (size_t)s->len;
+    while (n && s->p[n - 1] == 0) n--;
+    Snapshot* sn = n ? my_snap() : nullptr;
+    if (sn) {
+        std::u16string key = dir_key(s->p, n);
+        if (sn->dirs.count(key) || sn->subdirs.count(key)) {
+            if (g_existsChecked.load() < kSnapAttrChecks) {
+                int c = ++g_existsChecked;
+                if (!orig_MonoIOExists(s, err, mi)) {
+                    g_existsOff = true;
+                    logf("folder-collection exists self-check FAILED; the game checks folders itself from now on");
+                    return false;
+                }
+                if (c == kSnapAttrChecks) logf("folder-collection exists self-check passed (%d folders)", kSnapAttrChecks);
+            }
+            if (err) *err = 0;
+            g_existsHits++;
+            return true;
+        }
+    }
+    g_existsAsked++;
+    return orig_MonoIOExists(s, err, mi);
 }
 
 // ---------------------------------------------------------------- folder listings

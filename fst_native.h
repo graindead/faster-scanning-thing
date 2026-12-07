@@ -279,7 +279,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
 static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     uint64_t f0 = g_fast, s0 = g_slow, p0 = g_poolNonEmpty, m0 = g_md5Fast, g0 = g_getFast, o0 = g_getOrig;
     ULONGLONG t0 = GetTickCount64();
-    struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); snap_free(); } } guard;
+    struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); keep_for_write(); snap_free(); } } guard;
     uint64_t sl0 = g_snapListHits;
     uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup}, w0[2] = {g_mid.warned, g_chart.warned}, pa0[2] = {g_mid.pre, g_chart.pre};
     t_inScanLoop = true;

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.7.6
+
+- **Faster rescans.** On a 31,000-chart library an F9 rescan went from 3.6 s to 2.5 s, with the
+  same `songcache.bin`:
+  - The game's folder collection asks Windows whether every song folder it finds exists (about
+    33,000 times). FST answers from the folder listing it already takes when a scan starts. Folder
+    collection went from 0.8 s to 0.2 s.
+  - When writing the song cache, the game looks up the times of every `song.ini` and chart (about
+    64,000 files). For songs taken from the cache, which the scan didn't read or change, FST now
+    uses the times from that same folder listing and only asks Windows about the rest. That step
+    went from 0.56 s to 0.12 s.
+- Both check their first 300 answers per game session against Windows, and any difference turns
+  them off until the game restarts.
+
 ## v1.7.5
 
 - **Full scans about 10 s faster.** FST used to read song files ahead of the scan on one

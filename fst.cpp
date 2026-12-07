@@ -49,7 +49,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "1.7.5";
+static const char* kVersion = "1.7.6";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6161-final GameAssembly.dll
@@ -465,11 +465,55 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
         ULONGLONG t0 = GetTickCount64();
         std::vector<WIN32_FILE_ATTRIBUTE_DATA> data(paths.size());
         std::vector<uint8_t> ok(paths.size());
+        // Times kept from the scan's snapshot for folders taken from the song cache (WriteHint);
+        // everything else is asked of the OS, on several threads.
+        std::unique_ptr<WriteHint> hint(g_writeHint.exchange(nullptr));
+        if (hint && (g_writeHintOff || GetTickCount64() - hint->at > 30000)) hint.reset();
+        std::vector<size_t> ask;
+        ask.reserve(hint ? 4096 : paths.size());
+        size_t fromSnap = 0;
+        for (size_t j = 0; j < paths.size(); j++) {
+            if (hint) {
+                std::u16string k = attr_key(paths[j].data(), paths[j].size());
+                size_t slash = k.rfind(u'\\');
+                if (slash != std::u16string::npos && hint->unchanged.count(k.substr(0, slash))) {
+                    auto it = hint->files.find(k);
+                    if (it != hint->files.end()) { data[j] = it->second; ok[j] = 2; fromSnap++; continue; }
+                }
+            }
+            ask.push_back(j);
+        }
+        // Self-check: the first 300 answers taken from the snapshot (per game session) are
+        // also asked of the OS; any difference asks the OS for everything from then on.
+        if (fromSnap && g_writeHintChecked.load() < kSnapAttrChecks) {
+            for (size_t j = 0; j < paths.size() && g_writeHintChecked.load() < kSnapAttrChecks; j++) {
+                if (ok[j] != 2) continue;
+                int c = ++g_writeHintChecked;
+                WIN32_FILE_ATTRIBUTE_DATA real;
+                const WIN32_FILE_ATTRIBUTE_DATA& m = data[j];
+                bool same = GetFileAttributesExW((LPCWSTR)paths[j].c_str(), GetFileExInfoStandard, &real) &&
+                            real.dwFileAttributes == m.dwFileAttributes && real.nFileSizeHigh == m.nFileSizeHigh &&
+                            real.nFileSizeLow == m.nFileSizeLow &&
+                            memcmp(&real.ftLastWriteTime, &m.ftLastWriteTime, sizeof(FILETIME)) == 0 &&
+                            memcmp(&real.ftCreationTime, &m.ftCreationTime, sizeof(FILETIME)) == 0;
+                if (!same) {
+                    g_writeHintOff = true;
+                    logf("song cache write: snapshot times self-check FAILED; asking the OS for every file from now on");
+                    ask.clear();
+                    for (size_t i = 0; i < paths.size(); i++) ask.push_back(i);
+                    fromSnap = 0;
+                    break;
+                }
+                if (c == kSnapAttrChecks) logf("song cache write: snapshot times self-check passed (%d files)", kSnapAttrChecks);
+            }
+        }
         std::atomic<size_t> next{0};
         auto work = [&] {
-            for (size_t i; (i = next.fetch_add(64)) < paths.size();)
-                for (size_t j = i; j < i + 64 && j < paths.size(); j++)
+            for (size_t i; (i = next.fetch_add(64)) < ask.size();)
+                for (size_t q = i; q < i + 64 && q < ask.size(); q++) {
+                    size_t j = ask[q];
                     ok[j] = GetFileAttributesExW((LPCWSTR)paths[j].c_str(), GetFileExInfoStandard, &data[j]) != 0;
+                }
         };
         unsigned n = std::max(2u, std::min(16u, std::thread::hardware_concurrency()));
         std::vector<std::thread> ths;
@@ -478,7 +522,8 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
         attrs.reserve(paths.size());
         for (size_t i = 0; i < paths.size(); i++)
             if (ok[i]) attrs.emplace(attr_key(paths[i].data(), paths[i].size()), data[i]);
-        logf("song cache write: pre-stat %zu paths (%zu ok) in %.2f s", paths.size(), attrs.size(), (GetTickCount64() - t0) / 1000.0);
+        logf("song cache write: pre-stat %zu paths (%zu ok; %zu from the scan's snapshot, %zu asked of the OS) in %.2f s",
+             paths.size(), attrs.size(), fromSnap, ask.size(), (GetTickCount64() - t0) / 1000.0);
     }
     uint64_t h0 = g_attrHits, m0 = g_attrMiss;
     struct Guard { ~Guard() { t_inWriteCache = false; t_attrs = nullptr; } } guard;
@@ -855,6 +900,13 @@ static DWORD WINAPI init_thread(void*) {
                 if (memcmp(de, kDirInfoEnumerateFilesPrologue, sizeof kDirInfoEnumerateFilesPrologue) == 0) {
                     orig_DirInfoEnumerateFiles = (DirEnumFn)hook_prologue(nearMem, de, sizeof kDirInfoEnumerateFilesPrologue, (void*)hk_DirInfoEnumerateFiles);
                     logf("patched FileInfo listings");
+                    uint8_t* mx = (uint8_t*)(g_base + RVA_MonoIOExists);
+                    if (memcmp(mx, kMonoIOExistsPrologue, sizeof kMonoIOExistsPrologue) == 0) {
+                        orig_MonoIOExists = (MonoExistsFn)hook_prologue(nearMem, mx, sizeof kMonoIOExistsPrologue, (void*)hk_MonoIOExists);
+                        logf("patched folder-collection exists checks");
+                    } else {
+                        logf("exists-check code is not what FST expects; off");
+                    }
                 } else {
                     logf("FileInfo listing code is not what FST expects; off");
                 }
