@@ -14,15 +14,15 @@
 // frame while a menu is open), only while the game window has focus, no scan
 // is running and the main menu or song select is on screen. (Not
 // GlobalVariables.Update, which other mods may already hook.)
-static constexpr uintptr_t RVA_BaseMenuUpdate = 0x256cd0;  // void (BaseMenu*, MI*); MainMenu and SongSelect call it
-static const uint8_t kMenuUpdatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30};
-static constexpr uintptr_t RVA_SongScanTypeInfo = 0x3cea9f0;      // Il2CppClass* SongScan
-static constexpr uintptr_t RVA_SongScanRoutine = 0x3954f0;        // IEnumerator (SongScan*, bool full, MI*)
-static constexpr uintptr_t RVA_StartCoroutine = 0x289d450;        // Coroutine (MonoBehaviour*, IEnumerator, MI*)
-static constexpr uintptr_t RVA_GameObjectSetActive = 0x289af90;   // void (GameObject*, bool, MI*)
-static constexpr uintptr_t RVA_FindObjectOfType = 0x289ea10;      // Object (Type, bool includeInactive, MI*)
-static constexpr uintptr_t RVA_ComponentGetGameObject = 0x2898440;   // GameObject (Component*, MI*)
-static constexpr uintptr_t RVA_GameObjectActiveInHierarchy = 0x289b390; // bool (GameObject*, MI*)
+static constexpr uintptr_t RVA_BaseMenuUpdate = 0xa4d50;  // void (BaseMenu*, MI*); MainMenu and SongSelect call it
+static const uint8_t kMenuUpdatePrologue[9] = {0x40, 0x53, 0x48, 0x81, 0xec, 0xb0, 0x00, 0x00, 0x00};  // push rbx; sub rsp, 0xb0
+static constexpr uintptr_t RVA_SongScanTypeInfo = 0x3ce0d20;      // Il2CppClass* SongScan
+static constexpr uintptr_t RVA_SongScanRoutine = 0x11f5c0;        // IEnumerator (SongScan*, bool full, MI*)
+static constexpr uintptr_t RVA_StartCoroutine = 0x2894ae0;        // Coroutine (MonoBehaviour*, IEnumerator, MI*)
+static constexpr uintptr_t RVA_GameObjectSetActive = 0x2892620;   // void (GameObject*, bool, MI*)
+static constexpr uintptr_t RVA_FindObjectOfType = 0x28960a0;      // Object (Type, bool includeInactive, MI*)
+static constexpr uintptr_t RVA_ComponentGetGameObject = 0x288fad0;   // GameObject (Component*, MI*)
+static constexpr uintptr_t RVA_GameObjectActiveInHierarchy = 0x2892a20; // bool (GameObject*, MI*)
 // SongScan fields
 static constexpr size_t kSsIsScanning = 0x20, kSsCoroutine = 0x28, kSsSongSelect = 0x58,
                         kSsMainMenu = 0x60, kSsContainer = 0x68, kSsWaitForFinish = 0x70;
@@ -85,9 +85,9 @@ static bool window_is_ours() {
 // know, asks for the full list (ClientHashes) and the game answers on its own,
 // so the lobby's shared song list updates without rejoining.
 // FST_ONLINE_F9=0 turns this off.
-static constexpr uintptr_t RVA_NetManagerTypeInfo = 0x3cdc150;  // CHNetManager; static field 0 = instance
-static constexpr uintptr_t RVA_SongSyncTypeInfo = 0x3cb8540;    // song-sync class; static field 0 = list checksum (16 bytes)
-static constexpr uintptr_t RVA_SendChecksum = 0x135ae0;         // void (SongSync*, MI*): builds and sends Checksum
+static constexpr uintptr_t RVA_NetManagerTypeInfo = 0x3cd2300;  // CHNetManager; static field 0 = instance
+static constexpr uintptr_t RVA_SongSyncTypeInfo = 0x3cae7c0;    // song-sync class; static field 0 = list checksum (16 bytes)
+static constexpr uintptr_t RVA_SendChecksum = 0x2e6300;         // void (SongSync*, MI*): builds and sends Checksum
 static constexpr size_t kClientSongSync = 0xb8;
 // Song-sync object state (a fresh one, made on connect, has all three at 0):
 static constexpr size_t kSyncHashesSent = 0x10;   // int: hashes sent so far (50 per ClientHashes message)
@@ -148,8 +148,8 @@ static bool online_resend_checksum() {
 // By default the whole list is queued in one frame; the network library then
 // sends it as fast as the server confirms it.
 // FST_SEND_CHUNKS=<n> sets chunks per frame instead (1 = the game's pace); 0 = off.
-static constexpr uintptr_t RVA_SyncPump = 0x135630;       // void (SongSync*, MI*)
-static constexpr uintptr_t RVA_SendHashChunk = 0x135960;  // void (SongSync*, MI*): sends the next <=50 hashes
+static constexpr uintptr_t RVA_SyncPump = 0x2e5f50;       // void (SongSync*, MI*)
+static constexpr uintptr_t RVA_SendHashChunk = 0x2e6180;  // void (SongSync*, MI*): sends the next <=50 hashes
 static constexpr int kSendAll = 1000000;
 static int g_sendChunks = kSendAll;
 static ULONGLONG g_sendStartedAt = 0;
@@ -320,7 +320,7 @@ static void try_hotkey_scan(bool fromRequest) {
 // main menu. After an F9 scan started in song select, that menu music would
 // start behind song select and cut song previews short. So for that one call
 // (the scan has finished, song select is still on screen) we skip it.
-static constexpr uintptr_t RVA_MenuMusicPlay = 0x2ed6b0;  // void (MenuMusic*, MI*)
+static constexpr uintptr_t RVA_MenuMusicPlay = 0xdce60;  // void (MenuMusic*, MI*)
 static const uint8_t kMenuMusicPlayPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
 using MenuMusicFn = void (*)(Il2CppObject*, void*);
 static MenuMusicFn orig_MenuMusicPlay;
@@ -369,20 +369,20 @@ static bool is_scan_menu(Il2CppObject* self) {
 //   if (!SongList.IsCurrent("Available")) {
 //       entry  = SongList.At(menu.SelectedIndex());
 //       SongList.Apply(Filter("Available", entry), "Available", false);
-//       menu.RefreshView();                                     // vtable 0x358
-//       menu.Select(entry is SongEntry ? SongList.IndexOf(entry) : 0, true);  // vtable 0x3c8
+//       menu.RefreshView();                                     // vtable 0x2d8 (slot 26)
+//       menu.Select(entry is SongEntry ? SongList.IndexOf(entry) : 0, true);  // vtable 0x218 (slot 14)
 //   }
 // We run exactly that block on the open song select, from the end of its
 // Update. (Closing and reopening the menu instead cut song previews short:
 // it kills the preview coroutine part way through.)
-static constexpr uintptr_t RVA_SongListIsCurrent = 0x2caed0;   // bool (string, MI*)
-static constexpr uintptr_t RVA_MenuSelectedIndex = 0x255900;   // int (BaseMenu*, MI*)
-static constexpr uintptr_t RVA_SongListAt = 0x2c3270;          // object (int, MI*)
-static constexpr uintptr_t RVA_SongListFilter = 0x9a210;       // object (string, object, MI*)
-static constexpr uintptr_t RVA_SongListApply = 0x2c7fb0;       // void (object filter, string, bool, MI*)
-static constexpr uintptr_t RVA_SongListIndexOf = 0x2c63a0;     // int (SongEntry*, MI*)
-static constexpr uintptr_t RVA_StrAvailableSlot = 0x3ccdbf8;   // string literal "Available" (set once OnEnable has run)
-static constexpr uintptr_t RVA_SongEntryTypeInfo = 0x3cea870;
+static constexpr uintptr_t RVA_SongListIsCurrent = 0x22c7f0;   // bool (string, MI*)
+static constexpr uintptr_t RVA_MenuSelectedIndex = 0xa33e0;   // int (BaseMenu*, MI*)
+static constexpr uintptr_t RVA_SongListAt = 0x224b90;          // object (int, MI*)
+static constexpr uintptr_t RVA_SongListFilter = 0x1b6320;       // object (string, object, MI*)
+static constexpr uintptr_t RVA_SongListApply = 0x2298d0;       // void (object filter, string, bool, MI*)
+static constexpr uintptr_t RVA_SongListIndexOf = 0x227cc0;     // int (SongEntry*, MI*)
+static constexpr uintptr_t RVA_StrAvailableSlot = 0x3cc4c88;   // string literal "Available" (set once OnEnable has run)
+static constexpr uintptr_t RVA_SongEntryTypeInfo = 0x3ce0ba0;
 
 static constexpr size_t kMenuScroll = 0x3c;     // BaseMenu: first visible item
 static constexpr size_t kMenuRow = 0x40;        // BaseMenu: selected row on screen
@@ -402,16 +402,16 @@ static bool is_instance_of(Il2CppObject* o, void* cls) {  // same check the game
 //   label.text = label.text + string.Format("{0}", SongList.Count);
 // The online branch ("{0}/{1}" with the server's count) isn't needed: FST never
 // refreshes song select while online.
-static constexpr uintptr_t RVA_LocalizerInstance = 0x133010;   // object (MI*)
-static constexpr uintptr_t RVA_LocalizerGet = 0x132d70;        // string (object, string, MI*)
-static constexpr uintptr_t RVA_StringConcat2 = 0x198b190;      // string (s0, s1, MI*)
-static constexpr uintptr_t RVA_StringFormat1 = 0x198e5f0;      // string (fmt, object, MI*)
-static constexpr uintptr_t RVA_SongListCount = 0x2c76a0;       // int (MI*)
-static constexpr uintptr_t RVA_NetManagerIsOnline = 0x163b60;  // bool (CHNetManager*, MI*), as OnEnable checks it
-static constexpr uintptr_t RVA_IntTypeInfo = 0x3ca9888;
-static constexpr uintptr_t RVA_StrSongsSlot = 0x3cfe2e8;       // "Songs"
-static constexpr uintptr_t RVA_StrColonSpaceSlot = 0x3d1d520;  // ": "
-static constexpr uintptr_t RVA_StrFormat0Slot = 0x3d22440;     // "{0}"
+static constexpr uintptr_t RVA_LocalizerInstance = 0x1677b0;   // object (MI*)
+static constexpr uintptr_t RVA_LocalizerGet = 0x167660;        // string (object, string, MI*)
+static constexpr uintptr_t RVA_StringConcat2 = 0x1981fb0;      // string (s0, s1, MI*)
+static constexpr uintptr_t RVA_StringFormat1 = 0x1985410;      // string (fmt, object, MI*)
+static constexpr uintptr_t RVA_SongListCount = 0x228fc0;       // int (MI*)
+static constexpr uintptr_t RVA_NetManagerIsOnline = 0x233470;  // bool (CHNetManager*, MI*), as OnEnable checks it
+static constexpr uintptr_t RVA_IntTypeInfo = 0x3c9fa08;
+static constexpr uintptr_t RVA_StrSongsSlot = 0x3cf5a58;       // "Songs"
+static constexpr uintptr_t RVA_StrColonSpaceSlot = 0x3d14690;  // ": "
+static constexpr uintptr_t RVA_StrFormat0Slot = 0x3d19dc0;     // "{0}"
 static constexpr size_t kSongSelectCountLabel = 0x1e8;
 
 static bool literal_is(uintptr_t slot, std::u16string_view want) {
@@ -449,9 +449,9 @@ static bool refresh_song_count_label(Il2CppObject* menu) {
     return true;
 }
 
-static constexpr uintptr_t RVA_SongListSort = 0x2c3df0;        // void (sorter, MI*); stores its index at statics+0x50
-static constexpr uintptr_t RVA_SongListTypeInfo = 0x3cb5ab8;
-static constexpr uintptr_t RVA_SongListTryGet = 0x2c88b0;       // bool (Checksum*, SongEntry** out, MI*)
+static constexpr uintptr_t RVA_SongListSort = 0x225710;        // void (sorter, MI*); stores its index at statics+0x50
+static constexpr uintptr_t RVA_SongListTypeInfo = 0x3cabc38;
+static constexpr uintptr_t RVA_SongListTryGet = 0x22a1d0;       // bool (Checksum*, SongEntry** out, MI*)
 static constexpr size_t kSlCurrentSort = 0x50, kSlSorters = 0x68;  // SongList statics
 static constexpr size_t kSongEntryChecksum = 0x38;
 
@@ -509,7 +509,7 @@ static bool rebuild_song_select(Il2CppObject* menu) {
         Il2CppObject* filter = ((Il2CppObject * (*)(Il2CppString*, Il2CppObject*, void*))(g_base + RVA_SongListFilter))(avail, entry, nullptr);
         ((void (*)(Il2CppObject*, Il2CppString*, bool, void*))(g_base + RVA_SongListApply))(filter, avail, false, nullptr);
     }
-    (*(void (**)(Il2CppObject*, void*))(k + 0x358))(menu, *(void**)(k + 0x360));
+    (*(void (**)(Il2CppObject*, void*))(k + 0x2d8))(menu, *(void**)(k + 0x2e0));
     int oldRow = g_place.valid ? g_place.row : -1;
     g_place.valid = false;
     int sel = 0;
@@ -517,20 +517,20 @@ static bool rebuild_song_select(Il2CppObject* menu) {
     if (isSong) sel = ((int (*)(Il2CppObject*, void*))(g_base + RVA_SongListIndexOf))(entry, nullptr);
     if (!isSong || sel < 0 || oldRow < 0) {
         logf("F9: selected song not found after the scan; selection starts from the top");
-        (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, true, *(void**)(k + 0x3d0));
+        (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x218))(menu, sel, true, *(void**)(k + 0x220));
         return true;
     }
-    // Select (BaseMenu slot 41, 0x254e00) puts the selection on row startScrollingTop.
+    // Select (BaseMenu slot 14, 0xa2a80) puts the selection on row startScrollingTop.
     // After an F9 scan, keep it on the row it was on instead: same scroll arithmetic,
     // first visible item = sel - row, clamped to 0..max scroll (+0x44).
-    (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x3c8))(menu, sel, false, *(void**)(k + 0x3d0));
+    (*(void (**)(Il2CppObject*, int, bool, void*))(k + 0x218))(menu, sel, false, *(void**)(k + 0x220));
     int maxScroll = at<int32_t>(menu, kMenuMaxScroll);
     int scroll = std::clamp(sel - oldRow, 0, std::max(maxScroll, 0));
     if (sel - scroll >= 0) {
         *(int32_t*)((uint8_t*)menu + kMenuScroll) = scroll;
         *(int32_t*)((uint8_t*)menu + kMenuRow) = sel - scroll;
     }
-    (*(void (**)(Il2CppObject*, void*))(k + 0x188))(menu, *(void**)(k + 0x190));  // what Select(â€¦, true) runs
+    (*(void (**)(Il2CppObject*, void*))(k + 0x1a8))(menu, *(void**)(k + 0x1b0));  // what Select(â€¦, true) runs
     return true;
 }
 

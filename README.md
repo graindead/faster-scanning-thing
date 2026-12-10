@@ -6,7 +6,7 @@
 > **AI disclosure:** Faster Scanning Thing is written with an AI model (Anthropic's Claude, through Claude Code).
 > Every change is tested against the unmodded game before release.
 
-FST is an optimization and quality-of-life mod for Clone Hero v1.1.0.6161 (64-bit Windows).
+FST is an optimization and quality-of-life mod for Clone Hero v1.1.0.6169 (64-bit Windows).
 Mostly it speeds up parts of the game that do more work than they need to, around song
 libraries, without changing their results. It also adds a few things around rescanning, and
 lets songs with very long paths load. It's a single file, `winhttp.dll`, that goes in your
@@ -199,9 +199,10 @@ starting the game:
 
 ## Game version
 
-FST only works with Clone Hero v1.1.0.6161. It patches the game in specific places, so it checks
-the game build first. On any other version it writes a line in its log and does nothing, and the
-game runs normally. A new Clone Hero version needs a matching FST update.
+FST v2.0.0 and later only work with Clone Hero v1.1.0.6169; for v1.1.0.6161, use FST v1.9.0. FST
+patches the game in specific places, so it checks the game build first. On any other version it
+writes a line in its log and does nothing, and the game runs normally. A new Clone Hero version
+needs a matching FST update.
 
 ## How it works
 
@@ -365,9 +366,11 @@ path at the top of `build.bat`.
 
 ### When Clone Hero updates
 
-All the addresses are for GameAssembly.dll in v1.1.0.6161 (timestamp `0x6af745a7`). For a new
+All the addresses are for GameAssembly.dll in v1.1.0.6169 (timestamp `0x6b19ff4f`). For a new
 version, dump the game with Il2CppDumper, find the same methods by name and shape, and update the
-addresses and expected bytes in each section. FST checks them all at startup, so a wrong address
+addresses and expected bytes in each section. Also check virtual slots and the object pool's
+fields and generic-context offsets: 6169 reordered many classes' virtual slots and added a field
+to the pool. FST checks them all at startup, so a wrong address
 switches that part off instead of crashing the game.
 
 Test any change by scanning with and without the mod and comparing the two `songcache.bin` files.

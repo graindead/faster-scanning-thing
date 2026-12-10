@@ -60,23 +60,23 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
 // warning) runs the game's step. The first kMidCheck eligible charts of each session
 // also run the game's step and compare; any difference turns the native path off.
 // FST_MIDSCAN=0 turns it off; FST_MIDSCAN=check compares every chart (no speedup).
-static constexpr uintptr_t RVA_ChartStep = 0xc6e50;
+static constexpr uintptr_t RVA_ChartStep = 0x387a80;
 static const uint8_t kChartStepPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18};
-static constexpr uintptr_t RVA_IsMidiChart = 0x327a20;         // bool (SongEntry*, MI*)
-static constexpr uintptr_t RVA_FileCacheGet = 0x137bd0;        // ValueTuple<byte[],int>* (ret*, string path, MI*)
-static constexpr uintptr_t RVA_ComputeChecksum = 0x3268f0;     // bool (SongEntry*, bool, MI*)
-static constexpr uintptr_t RVA_SettingGet = 0x20d9310;         // bool (Setting*, MI*)
-static constexpr uintptr_t RVA_SettingsTypeInfo = 0x3cb0ab8;   // static +0x1e0: "allow duplicate songs"
-static constexpr uintptr_t RVA_LibraryTypeInfo = 0x3cb5ab8;
-static constexpr uintptr_t RVA_TryGetByChecksum = 0x2c88b0;    // bool (Checksum*, SongEntry** out, MI*)
-static constexpr uintptr_t RVA_ChecksumEquals = 0x20e0930;     // bool (Checksum*, Checksum*, MI*)
-static constexpr uintptr_t RVA_StringConcat4 = 0x198a890;      // string (s0, s1, s2, s3, MI*)
-static constexpr uintptr_t RVA_ListAdd = 0x2c5e830;            // void (List<T>*, T, MI*) shared generic
-static constexpr uintptr_t RVA_ListStringAddMI = 0x3cd1188;    // MethodInfo* slot used by the chart step
-static constexpr uintptr_t RVA_StrOpenParen = 0x3cd5b40;       // " (" literal slot
-static constexpr uintptr_t RVA_StrCloseParen = 0x3cfb1e0;      // ")" literal slot
-static constexpr uintptr_t RVA_ChartStepInit1 = 0x3f23be1;     // the step's metadata-init flags: set once it
-static constexpr uintptr_t RVA_ChartStepInit2 = 0x3f23be2;     // has run (and resolved the slots above)
+static constexpr uintptr_t RVA_IsMidiChart = 0x163d50;         // bool (SongEntry*, MI*)
+static constexpr uintptr_t RVA_FileCacheGet = 0x1bb2f0;        // ValueTuple<byte[],int>* (ret*, string path, MI*)
+static constexpr uintptr_t RVA_ComputeChecksum = 0x161650;     // bool (SongEntry*, bool, MI*)
+static constexpr uintptr_t RVA_SettingGet = 0x2118cd0;         // bool (Setting*, MI*)
+static constexpr uintptr_t RVA_SettingsTypeInfo = 0x3ca6c38;   // static +0x1e0: "allow duplicate songs"
+static constexpr uintptr_t RVA_LibraryTypeInfo = 0x3cabc38;
+static constexpr uintptr_t RVA_TryGetByChecksum = 0x22a1d0;    // bool (Checksum*, SongEntry** out, MI*)
+static constexpr uintptr_t RVA_ChecksumEquals = 0x2134220;     // bool (Checksum*, Checksum*, MI*)
+static constexpr uintptr_t RVA_StringConcat4 = 0x19816b0;      // string (s0, s1, s2, s3, MI*)
+static constexpr uintptr_t RVA_ListAdd = 0x2c579a0;            // void (List<T>*, T, MI*) shared generic
+static constexpr uintptr_t RVA_ListStringAddMI = 0x3cc7ac8;    // MethodInfo* slot used by the chart step
+static constexpr uintptr_t RVA_StrOpenParen = 0x3cccc78;       // " (" literal slot
+static constexpr uintptr_t RVA_StrCloseParen = 0x3cf2350;      // ")" literal slot
+static constexpr uintptr_t RVA_ChartStepInit1 = 0x3f1b9b7;     // the step's metadata-init flags: set once it
+static constexpr uintptr_t RVA_ChartStepInit2 = 0x3f1b9b8;     // has run (and resolved the slots above)
 static constexpr int kMidCheck = 200;
 // SongEntry fields
 static constexpr size_t kSeTracks = 0x20, kSeFolder = 0x30, kSeChecksum = 0x38, kSeScores = 0x60, kSeLyrics = 0x90,

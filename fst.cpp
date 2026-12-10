@@ -2,7 +2,7 @@
 //
 // Loads as winhttp.dll (every export forwards to the system copy), waits for
 // GameAssembly.dll, checks it is the exact build this was written against
-// (Clone Hero v1.1.0.6161), checks the bytes at every place it patches, and
+// (Clone Hero v1.1.0.6169), checks the bytes at every place it patches, and
 // only then patches. Each speedup switches itself off if its code doesn't match.
 //
 // What it changes, all on the game's own scan thread, in the game's own order:
@@ -49,33 +49,33 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "1.9.0";
+static const char* kVersion = "2.0.0";
 
 // ---------------------------------------------------------------- build pin
-// Clone Hero v1.1.0.6161-final GameAssembly.dll
-static constexpr uint32_t kTimeDateStamp = 0x6af745a7;
-static constexpr uint32_t kSizeOfImage = 0x4578000;
+// Clone Hero v1.1.0.6169-final GameAssembly.dll
+static constexpr uint32_t kTimeDateStamp = 0x6b19ff4f;
+static constexpr uint32_t kSizeOfImage = 0x456e000;
 
 // In ObjectPool<object>.Get (RVA 0x1024f30): call System.Activator.CreateInstance<object>(MethodInfo*)
-static constexpr uintptr_t RVA_PoolCreateCall = 0x10250b2;
-static constexpr uintptr_t RVA_ActivatorCreate = 0x63b900;
-static constexpr uintptr_t RVA_ScanLoop = 0xca610;  // full-scan folder loop, only used for the log line
+static constexpr uintptr_t RVA_PoolCreateCall = 0x101aa03;
+static constexpr uintptr_t RVA_ActivatorCreate = 0x631590;
+static constexpr uintptr_t RVA_ScanLoop = 0x38b350;  // full-scan folder loop, only used for the log line
 static const uint8_t kScanLoopPrologue[7] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08};
 
 // Per-thread pool (ObjectPool<T>.ThreadPool, shared <object> code):
 //   +0x10 int max, +0x18 List<T> items, +0x20 object lock, +0x28 int count
 // TryTake: lock; if count > 0 pop last. TrySteal: TryEnter lock; same.
 // Both start with *out = null and return false when count is 0.
-static constexpr uintptr_t RVA_PoolTryTake = 0xffc090;   // bool (ThreadPool*, T* out, MI*)
-static constexpr uintptr_t RVA_PoolTrySteal = 0xffbda0;  // bool (ThreadPool*, T* out, MI*)
+static constexpr uintptr_t RVA_PoolTryTake = 0xff0bf0;   // bool (ThreadPool*, T* out, MI*)
+static constexpr uintptr_t RVA_PoolTrySteal = 0xff0640;  // bool (ThreadPool*, T* out, MI*)
 static const uint8_t kTryTakePrologue[7] = {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18};
 static const uint8_t kTryStealPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
-static constexpr size_t kPoolCount = 0x28;
+static constexpr size_t kPoolCount = 0x30;  // 6169 added an owner-thread field before it (was 0x28)
 
 // In the chart-hash helper (RVA 0x20e1190: using var md5 = MD5.Create(); Set(md5.ComputeHash(data, 0, count))):
 // call HashAlgorithm.ComputeHash(byte[], int, int) -> byte[]
-static constexpr uintptr_t RVA_HashComputeCall = 0x20e1208;
-static constexpr uintptr_t RVA_ComputeHash = 0x19c9df0;
+static constexpr uintptr_t RVA_HashComputeCall = 0x21347f8;
+static constexpr uintptr_t RVA_ComputeHash = 0x19c0c00;
 
 // ---------------------------------------------------------------- il2cpp
 struct Il2CppObject { void* klass; void* monitor; };
@@ -266,14 +266,14 @@ static Il2CppObject* fast_create(void* mi) {
 // empty: it advances s_next exactly as the game would, then creates the
 // object. Anything else (non-empty pool, disposed, nulls, counter near
 // overflow, class not initialised) runs the game's own Get.
-static constexpr uintptr_t RVA_PoolGet = 0x1024f30;
+static constexpr uintptr_t RVA_PoolGet = 0x101a890;
 static const uint8_t kPoolGetPrologue[8] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x20};
 using PoolGetFn = Il2CppObject* (*)(Il2CppObject*, void*);
 using TlGetFn = Il2CppObject* (*)(Il2CppObject*, void*);
 static PoolGetFn orig_PoolGet;
 static TlGetFn game_TlGetValue;
 static uint32_t (*p_gchandle_new)(Il2CppObject*, bool);
-static constexpr uintptr_t RVA_TlGetValue = 0xb24c90;
+static constexpr uintptr_t RVA_TlGetValue = 0xb1ace0;
 
 struct OwnEntry { Il2CppObject* outer; Il2CppObject* inner; };
 static thread_local OwnEntry t_own[64];
@@ -297,7 +297,7 @@ static DWORD WINAPI count_logger(void*) {
 
 static void count_pool_get(void* mi) {
     void** rgctx = at<void**>(at<void*>(mi, 0x20), 0xc0);
-    void* k = rgctx && rgctx[0xa0 / 8] ? type_arg_class(rgctx[0xa0 / 8]) : nullptr;
+    void* k = rgctx && rgctx[0x90 / 8] ? type_arg_class(rgctx[0x90 / 8]) : nullptr;
     std::lock_guard<std::mutex> lk(g_countMu);
     g_typeCounts[k]++;
 }
@@ -325,7 +325,7 @@ static Il2CppObject* hk_PoolGet(Il2CppObject* outer, void* mi) {
         } else {
             Il2CppObject* tl = at<Il2CppObject*>(outer, 0x10);
             if (!tl) goto slow;
-            own = game_TlGetValue(tl, rgctx[0x60 / 8]);
+            own = game_TlGetValue(tl, rgctx[0x30 / 8]);
             if (!own) goto slow;
             AcquireSRWLockShared(&g_pinLock);
             bool pinned = g_pinned.count(outer) != 0;
@@ -342,7 +342,7 @@ static Il2CppObject* hk_PoolGet(Il2CppObject* outer, void* mi) {
         if (!pools) goto slow;
         int32_t len = (int32_t)pools->max_length;
         if (len > 1) {
-            void* cls = at<void*>(at<void*>(at<void*>(rgctx[0x98 / 8], 0x20), 0xc0), 0xf8);
+            void* cls = at<void*>(at<void*>(at<void*>(rgctx[0x88 / 8], 0x20), 0xc0), 0x20);
             if (!cls || !(at<uint8_t>(cls, 0x135) & 1)) goto slow;
             volatile LONG* next = at<volatile LONG*>(cls, 0xb8);
             if (!next) goto slow;
@@ -358,7 +358,7 @@ static Il2CppObject* hk_PoolGet(Il2CppObject* outer, void* mi) {
             }
         }
         g_getFast.store(g_getFast.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        return fast_create(rgctx[0xa0 / 8]);
+        return fast_create(rgctx[0x90 / 8]);
     }
 slow:
     g_getOrig.fetch_add(1, std::memory_order_relaxed);
@@ -393,8 +393,8 @@ static bool hk_TrySteal(Il2CppObject* self, Il2CppObject** out, void* mi) {
 // MethodInfo is in the metadata slot at RVA 0x3d22bf8); any other
 // instantiation goes to the original.
 struct SpanArg { const uint8_t* ptr; int32_t len; int32_t pad; };
-static constexpr uintptr_t RVA_SharedStartsWith = 0x2c79f60;
-static constexpr uintptr_t RVA_StartsWithCharMI = 0x3d22bf8;
+static constexpr uintptr_t RVA_SharedStartsWith = 0x2c62d90;
+static constexpr uintptr_t RVA_StartsWithCharMI = 0x3d18eb8;
 static const uint8_t kSharedStartsWithPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
 using StartsWithFn = bool (*)(SpanArg*, SpanArg*, void*);
 static StartsWithFn orig_StartsWith;
@@ -415,13 +415,13 @@ static bool hk_StartsWith(SpanArg* span, SpanArg* value, void* mi) {
 // all those attributes in parallel right before it starts and answer
 // FileSystem.FillAttributeInfo (RVA 0x1b03590) from them while it runs.
 // Paths we didn't stat successfully go to the game's own code.
-static constexpr uintptr_t RVA_WriteCache = 0xc97b0;           // void (Scanner*, MI*)
+static constexpr uintptr_t RVA_WriteCache = 0x38a3a0;           // void (Scanner*, MI*)
 static const uint8_t kWriteCachePrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x08};
-static constexpr uintptr_t RVA_FillAttributeInfo = 0x1b03590;  // int (string, WIN32_FILE_ATTRIBUTE_DATA*, bool, MI*)
+static constexpr uintptr_t RVA_FillAttributeInfo = 0x1afa380;  // int (string, WIN32_FILE_ATTRIBUTE_DATA*, bool, MI*)
 static const uint8_t kFillAttrPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x20};
-static constexpr uintptr_t RVA_SongListOwnerTypeInfo = 0x3cb5ab8;  // class whose static field 0 is List<SongEntry>
-static constexpr uintptr_t RVA_GetIniPath = 0x3279a0;
-static constexpr uintptr_t RVA_GetChartPath = 0x327550;
+static constexpr uintptr_t RVA_SongListOwnerTypeInfo = 0x3cabc38;  // class whose static field 0 is List<SongEntry>
+static constexpr uintptr_t RVA_GetIniPath = 0x163cd0;
+static constexpr uintptr_t RVA_GetChartPath = 0x163840;
 using WriteCacheFn = void (*)(Il2CppObject*, void*);
 using FillAttrFn = int32_t (*)(Il2CppString*, WIN32_FILE_ATTRIBUTE_DATA*, bool, void*);
 using PathGetterFn = Il2CppString* (*)(Il2CppObject*, void*);
@@ -564,12 +564,12 @@ using Pass6Fn = void* (*)(void*, void*, void*, void*, void*, void*);
 using Pass3Fn = void* (*)(void*, void*, void*);
 struct NetSendHook { uintptr_t rva; uint8_t len; const char* what; Pass6Fn orig; };
 static NetSendHook g_sendHooks[4] = {
-    {0x8e00, 6, "send to peer", nullptr}, {0x8860, 6, "send to all except", nullptr},
-    {0x91a0, 6, "send", nullptr}, {0x92e0, 5, "send (2)", nullptr}};
+    {0x358e0, 6, "send to peer", nullptr}, {0x35410, 6, "send to all except", nullptr},
+    {0x35c40, 6, "send", nullptr}, {0x35d70, 5, "send (2)", nullptr}};
 struct NetRecvHook { uintptr_t rva; const char* what; Pass3Fn orig; };
 static NetRecvHook g_recvHooks[5] = {
-    {0x82d0, "handler lookup", nullptr}, {0x8010, "dispatch A", nullptr}, {0x7ea0, "dispatch B", nullptr},
-    {0x8680, "dispatch C", nullptr}, {0x8250, "dispatch D", nullptr}};
+    {0x191e0, "handler lookup", nullptr}, {0x18f60, "dispatch A", nullptr}, {0, "dispatch B", nullptr},  // 0: not mapped to this build
+    {0x19650, "dispatch C", nullptr}, {0, "dispatch D", nullptr}};
 static std::mutex g_netMu;
 static std::string g_netLast;
 static int g_netRepeat = 0;
@@ -641,10 +641,10 @@ template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b
 // targetFrameRate at 60 fps (or the monitor's refresh rate if lower). On return it re-runs the
 // game's own setup with the same argument the game used, restoring its state.
 // FST_BACKGROUND_FPS=<n> picks another cap; 0 turns this off.
-static constexpr uintptr_t RVA_ApplyFrameRate = 0x3a1340;     // void (GlobalVariables*, bool forceVsync, MI*)
-static constexpr uintptr_t RVA_SetVSyncCount = 0x288c4d0;     // void (int, MI*)
-static constexpr uintptr_t RVA_GetVSyncCount = 0x288c460;     // int (MI*)
-static constexpr uintptr_t RVA_SetTargetFrameRate = 0x28794f0; // void (int, MI*)
+static constexpr uintptr_t RVA_ApplyFrameRate = 0x1191b0;     // void (GlobalVariables*, bool forceVsync, MI*)
+static constexpr uintptr_t RVA_SetVSyncCount = 0x2883b60;     // void (int, MI*)
+static constexpr uintptr_t RVA_GetVSyncCount = 0x2883af0;     // int (MI*)
+static constexpr uintptr_t RVA_SetTargetFrameRate = 0x2870b80; // void (int, MI*)
 using ApplyFrameRateFn = void (*)(Il2CppObject*, bool, void*);
 using SetIntFn = void (*)(int32_t, void*);
 using GetIntFn = int32_t (*)(void*);
@@ -827,6 +827,7 @@ static DWORD WINAPI init_thread(void*) {
 
     uint8_t* nearMem = alloc_near(g_base);
     if (!nearMem) { logf("could not allocate memory near GameAssembly; inactive"); return 0; }
+#ifndef FST_ONLY_F9  // test build (build_onlyf9.bat): only the F9 trigger, so scans are the game's own
 
     if (hookScan) orig_ScanLoop = (ScanLoopFn)hook_prologue(nearMem, scan, sizeof kScanLoopPrologue, (void*)hk_ScanLoop);
     uint8_t* relay = make_relay(nearMem, (void*)fast_create);
@@ -977,6 +978,10 @@ static DWORD WINAPI init_thread(void*) {
         logf("chart step code is not what FST expects; native .mid and .chart steps off");
     }
 
+#else
+    (void)hookScan;
+    logf("TEST BUILD: only the F9 trigger is patched; scans run the game's own code");
+#endif
     uint8_t* gvu = (uint8_t*)(g_base + RVA_BaseMenuUpdate);
     p_class_get_type = (decltype(p_class_get_type))GetProcAddress(ga, "il2cpp_class_get_type");
     p_type_get_object = (decltype(p_type_get_object))GetProcAddress(ga, "il2cpp_type_get_object");
@@ -1021,11 +1026,14 @@ static DWORD WINAPI init_thread(void*) {
         wchar_t sc[8];
         if (GetEnvironmentVariableW(L"FST_SEND_CHUNKS", sc, 8)) g_sendChunks = std::max(0, std::min(_wtoi(sc), kSendAll));
         uint8_t* pump = (uint8_t*)(g_base + RVA_SyncPump);
-        static const uint8_t kPump[9] = {0x80, 0x79, 0x18, 0x00, 0x74, 0x07, 0x33, 0xd2, 0xe9};
+        // In this build the pump has the chunk sender inlined (if sending, send one chunk of up to
+        // 50; clear the flag when the list is done); FST's pump calls the sender itself instead.
+        static const uint8_t kPump[10] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x80, 0x79, 0x18, 0x00};
+        static const uint8_t kSender[6] = {0x48, 0x89, 0x5c, 0x24, 0x18, 0x57};  // the chunk sender's own start
         if (g_sendChunks == 0) {
             logf("faster song-list upload off (FST_SEND_CHUNKS=0)");
         } else if (memcmp(pump, kPump, sizeof kPump) == 0 &&
-                   (uintptr_t)(pump + 13 + *(int32_t*)(pump + 9)) == g_base + RVA_SendHashChunk) {
+                   memcmp((uint8_t*)(g_base + RVA_SendHashChunk), kSender, sizeof kSender) == 0) {
             uint8_t* r = make_relay(nearMem, (void*)hk_SyncPump);
             uint8_t patch[5] = {0xE9};
             *(int32_t*)(patch + 1) = (int32_t)(r - (pump + 5));

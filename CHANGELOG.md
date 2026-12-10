@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.0.0
+
+- **For Clone Hero v1.1.0.6169.** Every address FST uses was moved to the new build. Players still
+  on v1.1.0.6161 should keep FST v1.9.0; on any other build FST does nothing, as before.
+- Features and results are the same as v1.9.0. On a 31,000-chart library, a full scan took 17 s
+  from starting the game (about 126 s for the game's own scan) and an F9 rescan 2.9 s (9.1 s),
+  with the same `songcache.bin` as the game's own scan.
+- In 6169 the song-list upload has its chunk sender built into the game's per-frame pump; FST
+  still replaces the pump with one that sends the whole list at once.
+
 ## v1.9.0
 
 - **Full scans about 4 s faster.** On a 31,000-chart library a full scan went from 16.9 s to

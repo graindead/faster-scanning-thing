@@ -22,15 +22,15 @@ struct Il2CppString { Il2CppObject obj; int32_t length; char16_t chars[1]; };
 struct ByteSpan { const uint8_t* ptr; int32_t len; };
 struct EncodingInfoRet { Il2CppObject* encoding; int32_t preamble; int32_t pad; };
 
-static constexpr uintptr_t RVA_Collect = 0xc5250;      // void (Scanner*, MI*): fills the folder set
+static constexpr uintptr_t RVA_Collect = 0x385f20;      // void (Scanner*, MI*): fills the folder set
 static const uint8_t kCollectPrologue[5] = {0x48, 0x89, 0x4c, 0x24, 0x08};
 static constexpr size_t kScannerPathSet = 0x90;        // HashSet<string>
-static constexpr uintptr_t RVA_ReadAllText = 0x54f80;  // string (string path, MI*)
+static constexpr uintptr_t RVA_ReadAllText = 0x14b260;  // string (string path, MI*)
 static const uint8_t kReadAllTextPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
-static constexpr uintptr_t RVA_ReadAllBytes = 0x56820; // byte[] (string path, MI*)
+static constexpr uintptr_t RVA_ReadAllBytes = 0x14ca40; // byte[] (string path, MI*)
 static const uint8_t kReadAllBytesPrologue[11] = {0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00};
-static constexpr uintptr_t RVA_DetectEncoding = 0x4d170; // EncodingInfoRet* (EncodingInfoRet* ret, ByteSpan*, MI*)
-static constexpr uintptr_t RVA_EncodingGetString = 0x19b45f0; // string (Encoding*, ByteSpan*, MI*)
+static constexpr uintptr_t RVA_DetectEncoding = 0x139550; // EncodingInfoRet* (EncodingInfoRet* ret, ByteSpan*, MI*)
+static constexpr uintptr_t RVA_EncodingGetString = 0x19ab400; // string (Encoding*, ByteSpan*, MI*)
 
 using CollectFn = void (*)(Il2CppObject*, void*);
 using ReadTextFn = Il2CppString* (*)(Il2CppString*, void*);
@@ -194,7 +194,7 @@ static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
 
 // Folders already in the library (loaded from songcache.bin): the scan loop skips those it
 // finds unchanged, so on a rescan the read-ahead only takes the others.
-static constexpr uintptr_t RVA_LibraryListOwner = 0x3cb5ab8;  // static field 0: List<SongEntry>
+static constexpr uintptr_t RVA_LibraryListOwner = 0x3cabc38;  // static field 0: List<SongEntry>
 static constexpr size_t kSongEntryFolder = 0x30;
 static int library_folders(std::vector<std::u16string>& out) {
     __try {
@@ -320,11 +320,11 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
 //     each session is compared with the game's own walk;
 //   - the per-folder EnumerateFiles in the scan loop (checked as below).
 // Any difference switches that part off for the rest of the session.
-static constexpr uintptr_t RVA_CacheLoad = 0xc60b0;          // void (Scanner*, bool, MI*)
+static constexpr uintptr_t RVA_CacheLoad = 0x386d80;          // void (Scanner*, bool, MI*)
 static const uint8_t kCacheLoadPrologue[9] = {0x88, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4c, 0x24, 0x08};
-static constexpr uintptr_t RVA_EnumerateFiles3 = 0x1b21340;  // IEnumerable<string> (string, string, EnumerationOptions, MI*)
+static constexpr uintptr_t RVA_EnumerateFiles3 = 0x1b18130;  // IEnumerable<string> (string, string, EnumerationOptions, MI*)
 static const uint8_t kEnumerateFiles3Prologue[7] = {0x48, 0x83, 0xec, 0x38, 0x4d, 0x8b, 0xc8};
-static constexpr uintptr_t RVA_GlobalVariablesTypeInfo = 0x3d081c8;  // static field 1 (0x8) = instance; +0x98 = List<string> song folders
+static constexpr uintptr_t RVA_GlobalVariablesTypeInfo = 0x3cfe378;  // static field 1 (0x8) = instance; +0x98 = List<string> song folders
 using CacheLoadFn = void (*)(Il2CppObject*, bool, void*);
 using EnumFiles3Fn = Il2CppObject* (*)(Il2CppString*, Il2CppString*, Il2CppObject*, void*);
 static CacheLoadFn orig_CacheLoad;
@@ -375,7 +375,7 @@ struct WriteHint {
         return allButWritten ? !written.count(folder) : unchanged.count(folder) != 0;
     }
 };
-static constexpr uintptr_t RVA_WriteIni = 0x31da20;  // void (SongEntry*, bool create, bool, MI*)
+static constexpr uintptr_t RVA_WriteIni = 0x15aab0;  // void (SongEntry*, bool create, bool, MI*)
 static const uint8_t kWriteIniPrologue[10] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x20};
 using WriteIniFn = void (*)(Il2CppObject*, bool, bool, void*);
 static WriteIniFn orig_WriteIni;
@@ -649,7 +649,7 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
 // folder's times, are current there). Only plain absolute paths of under MAX_PATH
 // characters; anything else, or anything not in the snapshot, goes to the game. The first
 // 300 answers are compared with the game's own; any difference switches this off.
-static constexpr uintptr_t RVA_FileGetAttributes = 0x1b28690;  // FileAttributes (string path, MI*)
+static constexpr uintptr_t RVA_FileGetAttributes = 0x1b1f480;  // FileAttributes (string path, MI*)
 static const uint8_t kFileGetAttributesPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
 using GetAttrsFn = int32_t (*)(Il2CppString*, void*);
 static GetAttrsFn orig_FileGetAttributes;
@@ -696,7 +696,7 @@ static int32_t hk_FileGetAttributes(Il2CppString* path, void* mi) {
 // for folders in the snapshot; anything else goes to the OS. The first 300 answers are
 // compared with the game's own answer; any difference switches this off for the session.
 // Paths of MAX_PATH characters or more always go to the game (see below).
-static constexpr uintptr_t RVA_MonoIOExists = 0x1963490;  // bool (ReadOnlySpan<char>*, MonoIOError*, MI*)
+static constexpr uintptr_t RVA_MonoIOExists = 0x195a2b0;  // bool (ReadOnlySpan<char>*, MonoIOError*, MI*)
 static const uint8_t kMonoIOExistsPrologue[6] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57};
 struct CharSpan { const char16_t* p; int32_t len; };
 using MonoExistsFn = bool (*)(CharSpan*, int32_t*, void*);
@@ -739,7 +739,7 @@ static bool hk_MonoIOExists(CharSpan* s, int32_t* err, void* mi) {
 // paths instead of letting it list the folder again. The first kListChecks
 // served folders are also listed by the game's own code and compared; on any
 // difference this is switched off for good.
-static constexpr uintptr_t RVA_EnumerateFiles = 0x1b213e0;  // IEnumerable<string> (string path, MI*)
+static constexpr uintptr_t RVA_EnumerateFiles = 0x1b181d0;  // IEnumerable<string> (string path, MI*)
 static const uint8_t kEnumerateFilesPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30};
 using EnumFilesFn = Il2CppObject* (*)(Il2CppString*, void*);
 static EnumFilesFn orig_EnumerateFiles;
@@ -875,9 +875,9 @@ static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* patter
 // DirectoryInfo.EnumerateFiles() (the cache load lists every cached song's folder this way):
 // FileInfo objects built the way the game's enumerator builds them (FileSystemInfo.Create:
 // the internal FileInfo constructor with isNormalized, then the listing's file data).
-static constexpr uintptr_t RVA_DirInfoEnumerateFiles = 0x1b20420;  // IEnumerable<FileInfo> (DirectoryInfo*, MI*)
+static constexpr uintptr_t RVA_DirInfoEnumerateFiles = 0x1b17210;  // IEnumerable<FileInfo> (DirectoryInfo*, MI*)
 static const uint8_t kDirInfoEnumerateFilesPrologue[5] = {0x48, 0x89, 0x5c, 0x24, 0x10};
-static constexpr uintptr_t RVA_FileInfoCtorInternal = 0x1b22430;  // void (FileInfo*, string originalPath, string fullPath, string fileName, bool isNormalized, MI*)
+static constexpr uintptr_t RVA_FileInfoCtorInternal = 0x1b19220;  // void (FileInfo*, string originalPath, string fullPath, string fileName, bool isNormalized, MI*)
 static constexpr size_t kFsiData = 0x18, kFsiDataInit = 0x3c, kFsiFullPath = 0x40, kFsiOriginalPath = 0x48, kFsiName = 0x50;
 using DirEnumFn = Il2CppObject* (*)(Il2CppObject*, void*);
 static DirEnumFn orig_DirInfoEnumerateFiles;
