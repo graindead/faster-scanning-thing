@@ -14,13 +14,13 @@ Clone Hero folder.
 
 What it changes:
 
-- Song scans take less time: on a 31,000-chart library, a full scan takes about 13 s instead of
-  102–152 s, and a rescan about 2.5 s instead of 6 (see [Speed](#speed)). The song cache the game writes
-  is the same as without FST.
+- Song scans take less time: a full scan was about 7× faster and a rescan about 3× faster on a
+  31,000-chart library (see [Speed](#speed); how much depends on your library, CPU and drive). The
+  song cache the game writes is the same as without FST.
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
 - When you join a server, your song list is sent to it all at once instead of over about 600
-  frames: the server had answered for it in 0.5–1.4 s instead of about 20 s.
+  frames (on 6161 the server had answered for it in 0.5–1.4 s instead of about 20 s).
 - While the game is in the background, it's capped at 60 fps.
 - Songs whose files have paths of 260 characters or more load, if Windows' long paths setting
   is on (see [Long paths](#long-paths)). Without FST the game lists them in `badsongs.txt`.
@@ -29,7 +29,18 @@ Everything else in the game is left alone.
 
 ## Speed
 
-On a library of about 31,000 charts on an SSD:
+On Clone Hero v1.1.0.6169 (FST v2.0.0), a library of about 31,000 charts on an SSD, measured the
+same day:
+
+| | Full scan | F9 rescan |
+|---|---|---|
+| Without FST | about 130 s (126 s scan) | 9.1 s |
+| FST v2.0.0 | 17 s | 2.9 s |
+| Speedup | about 7× | about 3× |
+
+The song list upload hasn't been measured on 6169 yet (there's no 6169 server to test against).
+
+Earlier versions, on Clone Hero v1.1.0.6161, same library:
 
 | | Full scan | F9 rescan | Song list sent online |
 |---|---|---|---|
