@@ -21,7 +21,7 @@ static constexpr uintptr_t RVA_ScreenGetWidth = 0x2889050;     // int (MI*)
 static constexpr uintptr_t RVA_ScreenGetHeight = 0x2888f00;    // int (MI*)
 // PlayerCamera fields
 static constexpr size_t kPcCountSerialized = 0x20, kPcCountShown = 0x24, kPcCount = 0x28, kPcMoving = 0x34,
-                        kPcPlayer = 0x38, kPcCamera = 0x80, kPcReleased = 0x9e;
+                        kPcPlayer = 0x38, kPcCamera = 0x80, kPcShake = 0x88, kPcReleased = 0x9e;
 // BasePlayer, GameManager, player and profile fields
 static constexpr size_t kBpGameManager = 0x20, kBpPlayer = 0x88, kBpVisualIndex = 0xa0;
 static constexpr size_t kGmGlobals = 0x28, kGmPlayers = 0x58, kGmPlayerCount = 0x190;
@@ -298,6 +298,22 @@ static void turn_ring_strut(Il2CppObject* bp, int pos, int players, bool gameLay
     if (std::abs(k.y - scale) > 0.001f) k.y = scale, set(RVA_SetLocalScale, strut, k);
 }
 
+// The game shakes a highway's camera on a broken combo and on drum hits, always back to where the
+// camera rests. It notes that place when the camera stops moving, but just before the camera's last
+// step. FST switches layouts in a single step, so the place noted was the old layout's and the next
+// shake pulled the camera back there. Note it again once the camera is where it belongs, and drop a
+// shake that is still running towards the old place.
+static constexpr uintptr_t RVA_CameraShakeStart = 0x8ae30;  // void (CameraShake*, MI*)
+static constexpr size_t kShakeRunning = 0x69, kShakeReturning = 0x6a;
+
+static void note_resting_place(Il2CppObject* playerCamera) {
+    Il2CppObject* shake = at<Il2CppObject*>(playerCamera, kPcShake);
+    if (!unity_alive(shake)) return;
+    put<uint8_t>(shake, kShakeRunning, 0);
+    put<uint8_t>(shake, kShakeReturning, 0);
+    ((void (*)(Il2CppObject*, void*))(g_base + RVA_CameraShakeStart))(shake, nullptr);
+}
+
 static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* bp = at<Il2CppObject*>(self, kPcPlayer);
     Il2CppObject* gm = unity_alive(bp) ? at<Il2CppObject*>(bp, kBpGameManager) : nullptr;
@@ -322,7 +338,9 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
         put<float>(self, kPcCountShown, opening ? want + 1 : want);
         put<uint8_t>(self, kPcMoving, 1);  // makes the game's Update apply it
     }
+    bool moving = at<uint8_t>(self, kPcMoving) != 0;
     orig_PlayerCameraUpdate(self, mi);
+    if (moving && !at<uint8_t>(self, kPcMoving) && players >= 3 && players <= 4) note_resting_place(self);
     Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
     if (!unity_alive(camera)) return;
     raise_highway(camera, ours && pos == local);
