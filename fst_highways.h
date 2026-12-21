@@ -1,6 +1,6 @@
 // fst_highways.h: part of fst.cpp, split out only to keep files small. It is included by
 // fst.cpp at exactly this point and relies on everything declared before it there;
-// it is not a standalone header. Contents: the highway layouts for 3 and 4 players (F8).
+// it is not a standalone header. Contents: the highway layouts for 2 to 4 players (F8).
 
 // ---------------------------------------------------------------- highway layouts
 // The game gives each player's camera a full-height column of the screen (1/n wide) and tilts
@@ -11,7 +11,7 @@
 // size. The others are told there are 2 players (same angle, frets and HUD as a two-player
 // highway) and are drawn smaller in the room left beside it. Only what is drawn changes.
 // This is for online play: with several players on this PC (or none, when spectating) there is no
-// main highway, so those songs always look as the game draws them, and so do one and two highways.
+// main highway, so those songs always look as the game draws them.
 // F8 during a song switches; FST.ini keeps the choice.
 static constexpr uintptr_t RVA_PlayerCameraUpdate = 0x29b150;  // void (PlayerCamera*, MI*)
 static const uint8_t kPlayerCameraUpdatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x50};  // push rbx; sub rsp, 0x50
@@ -49,6 +49,7 @@ static wchar_t g_iniPath[MAX_PATH];
 // Where a highway goes: middle (0..1 across), bottom (0..1 of the normal height), size (1 = a two-player highway).
 struct Slot { float cx, bottom, size; };
 // A highway of size 1 is 0.43 of the screen wide, which leaves 0.285 on each side of yours.
+// One other, in a song for two: on the left or the right, the side of the layout's pair.
 // Two others: one on each side, the same in every layout.
 static const Slot kSlots3[3] = {{0.144f, 0, 0.67f}, {0.856f, 0, 0.67f}, {}};
 // Three others: [layout - 1][the other players, in the game's order]
@@ -71,21 +72,27 @@ static void load_layout() {
     g_layout = v >= 0 && v < kLayoutCount ? v : kLayoutGame;
 }
 
-// With fewer than three others the layouts are all the same, so F8 only goes between one of them (the one
-// used last) and the default there.
-static void next_layout(int others) {
+static bool pair_on_right(int layout) { return layout == kLayoutCenterPairRight || layout == kLayoutRowPairRight; }
+
+// In a song for two only the side matters: F8 goes default, left, right. With two others the layouts are
+// all the same, so it only goes between one of them (the one used last) and the default. Both keep to the
+// kind of layout used last (full-size center or single row) for when there are more players again.
+static void next_layout(int players, int others) {
     static int lastCustom = kLayoutCenterPairLeft;
     if (g_layout != kLayoutGame) lastCustom = g_layout;
-    if (others < 3) g_layout = g_layout == kLayoutGame ? lastCustom : kLayoutGame;
+    if (players == 2) {
+        if (g_layout == kLayoutGame) g_layout = pair_on_right(lastCustom) ? lastCustom - 1 : lastCustom;
+        else g_layout = pair_on_right(g_layout) ? kLayoutGame : g_layout + 1;
+    } else if (others < 3) g_layout = g_layout == kLayoutGame ? lastCustom : kLayoutGame;
     else g_layout = (g_layout + 1) % kLayoutCount;
     const wchar_t value[2] = {(wchar_t)(L'0' + g_layout), 0};
     bool saved = WritePrivateProfileStringW(L"highways", L"layout", value, g_iniPath) != 0;
     logf("F8: highway layout: %s%s", kLayoutNames[g_layout], saved ? "" : " (couldn't save it to FST.ini)");
 }
 
-static void poll_layout_key(bool usable, int others) {
+static void poll_layout_key(bool usable, int players, int others) {
     bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    if (down && !g_f8Down && usable && window_is_ours()) next_layout(others);
+    if (down && !g_f8Down && usable && window_is_ours()) next_layout(players, others);
     g_f8Down = down;
 }
 
@@ -147,7 +154,8 @@ static void raise_highway(Il2CppObject* camera, bool raise) {
 static void (*p_gchandle_free)(uint32_t);
 
 // The score box is in the scene's "HUD" object, which the game puts at the same place on the right
-// for 3 and 4 players. FST moves it in two cases:
+// for 3 and 4 players, and between the highways for 2. FST moves it in three cases:
+// - a layout for two players: to where it is for 3 and 4, as your highway is in the middle
 // - a stacked pair of highways is on the right, below it: to the left, where there is room
 // - the game's own layout: up a little. The combo counter that drops out of the box at 50 notes
 //   otherwise covers the solo counter of the highway on the far right.
@@ -159,7 +167,7 @@ static constexpr uintptr_t RVA_SetLocalPosition = 0x28a1ab0;       // void (Tran
 static constexpr uintptr_t RVA_HudString = 0x3d08900;              // "HUD"; the game has loaded it by the time a song runs
 struct UnityVec3 { float x, y, z; };
 struct HudPlace { float x, y; };                                   // 108 pixels per unit at 1080p
-static constexpr HudPlace kHudGame{0.9f, 3.0f}, kHudLeft{-13.06f, 3.0f}, kHudRaised{0.9f, 3.45f};
+static constexpr HudPlace kHudGame{0.9f, 3.0f}, kHudGame2{-6.0f, 2.0f}, kHudLeft{-13.06f, 3.0f}, kHudRaised{0.9f, 3.45f};
 
 // A Unity object FST looks up and keeps between frames. Nothing in the game refers to that
 // particular wrapper, so the garbage collector may take it; a weak handle says when it has.
@@ -193,7 +201,7 @@ static void move_score_box(Il2CppObject* gm, const HudPlace& to) {
     UnityVec3 at;
     ((UnityVec3* (*)(UnityVec3*, Il2CppObject*, void*))(g_base + RVA_GetLocalPosition))(&at, hud, nullptr);
     auto is_at = [&](const HudPlace& p) { return std::abs(at.x - p.x) < 0.001f && std::abs(at.y - p.y) < 0.001f; };
-    if (is_at(to) || !(is_at(kHudGame) || is_at(kHudLeft) || is_at(kHudRaised))) return;
+    if (is_at(to) || !(is_at(kHudGame) || is_at(kHudGame2) || is_at(kHudLeft) || is_at(kHudRaised))) return;
     at.x = to.x, at.y = to.y;
     ((void (*)(Il2CppObject*, UnityVec3*, void*))(g_base + RVA_SetLocalPosition))(hud, &at, nullptr);
 }
@@ -223,7 +231,7 @@ static void place_solo_counter(Il2CppObject* bp, int pos, int players, int shown
     // By position. x: where the game put it; dy: how far FST moved it up or down; set: the x it was
     // left at; room: the most x could be there; shownAs: 0 while it is where the game put it
     static struct { Il2CppObject* counter; float x, dy, set, room; int shownAs; } last[4];
-    if (shownAs == players) shownAs = 0;
+    if (shownAs == players && !slot) shownAs = 0;
     Il2CppObject* counter = at<Il2CppObject*>(bp, kBpSoloCounter);
     if (pos < 0 || pos > 3 || !unity_alive(counter)) return;
     Il2CppObject* rect = ((ObjFn)(g_base + RVA_ComponentGetTransform))(counter, nullptr);
@@ -324,42 +332,48 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* globals = at<Il2CppObject*>(gm, kGmGlobals);
     bool versus = globals && at<int32_t>(globals, kGvGameMode) == kVersus;
     Seats seats;
-    if (players == 3 || players == 4) seats = find_seats(gm);
+    if (players >= 2 && players <= 4) seats = find_seats(gm);
     int local = seats.local;
     bool usable = local >= 0 && local < players;
-    poll_layout_key(usable, seats.others);
+    poll_layout_key(usable, players, seats.others);
     bool ours = usable && g_layout != kLayoutGame && pos >= 0 && pos < players && (pos == local || seats.other[pos]);
     float want = !ours ? (float)players : pos == local ? 1.0f : 2.0f;
-    if (players >= 3 && players <= 4 && at<float>(self, kPcCount) != want) {
+    static Il2CppObject* placed[4];  // the cameras FST has placed, by position
+    if (players >= 2 && players <= 4 && at<float>(self, kPcCount) != want) {
         // If the song's opening zoom is running, start it from one step out, as the game does
         bool opening = at<uint8_t>(self, kPcMoving) != 0;
         put<float>(self, kPcCountSerialized, want);
         put<float>(self, kPcCount, want);
         put<float>(self, kPcCountShown, opening ? want + 1 : want);
         put<uint8_t>(self, kPcMoving, 1);  // makes the game's Update apply it
+    } else if (!ours && pos >= 0 && pos < 4 && placed[pos] == self) {
+        put<uint8_t>(self, kPcMoving, 1);  // same count as before, but the game has to place it again
     }
+    if (pos >= 0 && pos < 4) placed[pos] = ours ? self : nullptr;
     bool moving = at<uint8_t>(self, kPcMoving) != 0;
     orig_PlayerCameraUpdate(self, mi);
-    if (moving && !at<uint8_t>(self, kPcMoving) && players >= 3 && players <= 4) note_resting_place(self);
+    if (moving && !at<uint8_t>(self, kPcMoving) && players >= 2 && players <= 4) note_resting_place(self);
     Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
     if (!unity_alive(camera)) return;
     raise_highway(camera, ours && pos == local);
     // The others fill the layout's places in the game's order, so when someone leaves the rest
-    // re-form. A last one stays on the side it was on.
+    // re-form. A last one stays on the side it was on, unless the song started with two players.
     static bool onRight[4];
     Slot place{};
     bool other = ours && pos != local;
     if (other) {
         int rank = 0;
         for (int i = 0; i < pos; i++) rank += seats.other[i];
+        if (players == 2) onRight[pos] = pair_on_right(g_layout);
         place = seats.others == 3 ? kSlots4[g_layout - 1][rank] : kSlots3[seats.others == 2 ? rank : onRight[pos] ? 1 : 0];
         onRight[pos] = place.cx > 0.5f;
         if (versus && place.bottom > 0) place.bottom = kVersusStackBottom;
     }
-    if (players == 3 || players == 4) place_solo_counter(bp, pos, players, (int)want, versus, other ? &place : nullptr), turn_ring_strut(bp, pos, players, !ours);
-    if ((players == 3 || players == 4) && (pos == local || local < 0)) {
+    if (players >= 2 && players <= 4) place_solo_counter(bp, pos, players, (int)want, versus, other ? &place : nullptr);
+    if (players == 3 || players == 4) turn_ring_strut(bp, pos, players, !ours);
+    if (players >= 2 && players <= 4 && (pos == local || local < 0)) {
         bool custom = usable && g_layout != kLayoutGame;
-        move_score_box(gm, !custom ? kHudRaised : seats.others == 3 && g_layout == kLayoutCenterPairRight ? kHudLeft : kHudGame);
+        move_score_box(gm, !custom ? players == 2 ? kHudGame2 : kHudRaised : seats.others == 3 && g_layout == kLayoutCenterPairRight ? kHudLeft : kHudGame);
     }
     if (!ours) return;
     static int shownPlayers, shownLocal, shownOthers;
@@ -410,5 +424,5 @@ static void install_highways(uint8_t*& nearMem) {
     load_layout();
     orig_PlayerCameraUpdate = (MenuUpdateFn)prepare_hook(nearMem, up, sizeof kPlayerCameraUpdatePrologue, (void*)hk_PlayerCameraUpdate, g_cameraPatch);
     g_cameraReady = true;
-    logf("highway layouts ready for online songs with 3 or 4 highways (F8; now: %s)", kLayoutNames[g_layout]);
+    logf("highway layouts ready for online songs with 2 to 4 highways (F8; now: %s)", kLayoutNames[g_layout]);
 }
