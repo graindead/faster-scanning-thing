@@ -24,7 +24,9 @@ static constexpr size_t kPcCountSerialized = 0x20, kPcCountShown = 0x24, kPcCoun
                         kPcPlayer = 0x38, kPcCamera = 0x80, kPcReleased = 0x9e;
 // BasePlayer, GameManager, player and profile fields
 static constexpr size_t kBpGameManager = 0x20, kBpPlayer = 0x88, kBpVisualIndex = 0xa0;
-static constexpr size_t kGmPlayers = 0x58, kGmPlayerCount = 0x190;
+static constexpr size_t kGmGlobals = 0x28, kGmPlayers = 0x58, kGmPlayerCount = 0x190;
+static constexpr size_t kGvGameMode = 0x50;
+static constexpr int32_t kVersus = 2;
 static constexpr size_t kPlayerProfile = 0x10, kProfileIsRemote = 0xb1;
 
 template <class T> static void put(void* p, size_t off, T v) { *(T*)((uint8_t*)p + off) = v; }
@@ -59,6 +61,10 @@ static const Slot kSlots4[kLayoutCount - 1][3] = {
     {{0.071f, 0, 0.33f}, {0.214f, 0, 0.33f}, {0.856f, 0, 0.33f}},
     {{0.144f, 0, 0.33f}, {0.786f, 0, 0.33f}, {0.929f, 0, 0.33f}},
 };
+
+// In versus every highway has a scoreboard above it (its top is at 0.8 of the highway's height), so
+// the upper one of a stacked pair goes higher.
+static constexpr float kVersusStackBottom = 0.42f;
 
 static void load_layout() {
     int v = (int)GetPrivateProfileIntW(L"highways", L"layout", kLayoutGame, g_iniPath);
@@ -106,6 +112,10 @@ static Seats find_seats(Il2CppObject* gm) {
     return s;
 }
 
+// How much of the screen's width a highway gets. A two-player highway's column is half the screen; at
+// the edges, keep its middle where it belongs.
+static float slot_width(const Slot& s) { return std::min({0.5f * s.size, 2 * s.cx, 2 * (1 - s.cx)}); }
+
 // slot: null for this PC's player
 static void place_highway(Il2CppObject* camera, const Slot* slot) {
     float width = (float)game_ScreenWidth(nullptr), height = (float)game_ScreenHeight(nullptr);
@@ -113,8 +123,7 @@ static void place_highway(Il2CppObject* camera, const Slot* slot) {
     float full = width / height / (16.0f / 9.0f);  // the game's own height for every highway
     UnityRect r{0, 0, 1, full};
     if (slot) {
-        // A two-player highway's column is half the screen; at the edges, keep its middle where it belongs
-        float w = std::min({0.5f * slot->size, 2 * slot->cx, 2 * (1 - slot->cx)});
+        float w = slot_width(*slot);
         r = {slot->cx - w / 2, slot->bottom * full, w, slot->size * full};
     }
     game_CameraSetRect(camera, &r, nullptr);
@@ -196,21 +205,24 @@ static void move_score_box(Il2CppObject* gm, const HudPlace& to) {
 // still moves the counter along, so its y ends up higher with more players.
 // A highway FST draws as if there were fewer players needs the x for that many, or the counter covers
 // notes. There is no zoom left to follow then, so the y is just the marker's, as in single player.
+// In versus the scoreboard is above the highway, so there it goes beside those highways as well.
+// A small highway near the edge of the screen has less room beside it; there the counter goes closer.
 static constexpr uintptr_t RVA_GetAnchoredPosition = 0x289a930;  // Vector2 (RectTransform*, MI*)
 static constexpr uintptr_t RVA_SetAnchoredPosition = 0x289b080;  // void (RectTransform*, Vector2, MI*)
 static constexpr uintptr_t RVA_ComponentGetTransform = 0x288fb10; // Transform (Component*, MI*)
 static constexpr uintptr_t RVA_TransformGetParent = 0x28a01f0;   // Transform (Transform*, MI*)
 static constexpr uintptr_t RVA_TransformFind = 0x28a00a0;        // Transform (Transform*, string, MI*)
-static constexpr uintptr_t RVA_SoloMoveString = 0x3cf3c58;       // "Solo Move"; loaded once the game has used it
 static constexpr size_t kBpSoloCounter = 0x58;
 struct alignas(8) UnityVec2 { float x, y; };
 
 static float solo_side(int players) { return (players > 1 ? 1.9f : 1.0f) / players; }
 
-static void place_solo_counter(Il2CppObject* bp, int pos, int players, int shownAs) {
+static constexpr float kSoloHalfWidth = 95;  // of 1920 units across the screen, like the x
+
+static void place_solo_counter(Il2CppObject* bp, int pos, int players, int shownAs, bool versus, const Slot* slot) {
     // By position. x: where the game put it; dy: how far FST moved it up or down; set: the x it was
-    // left at; shownAs: 0 while it is where the game put it
-    static struct { Il2CppObject* counter; float x, dy, set; int shownAs; } last[4];
+    // left at; room: the most x could be there; shownAs: 0 while it is where the game put it
+    static struct { Il2CppObject* counter; float x, dy, set, room; int shownAs; } last[4];
     if (shownAs == players) shownAs = 0;
     Il2CppObject* counter = at<Il2CppObject*>(bp, kBpSoloCounter);
     if (pos < 0 || pos > 3 || !unity_alive(counter)) return;
@@ -219,24 +231,26 @@ static void place_solo_counter(Il2CppObject* bp, int pos, int players, int shown
     auto position = (UnityVec2 (*)(Il2CppObject*, void*))(g_base + RVA_GetAnchoredPosition);
     UnityVec2 p = position(rect, nullptr);
     auto& l = last[pos];
-    if (l.counter != counter || p.x != l.set) l = {counter, p.x, 0, p.x, 0};  // new, or the game placed it again
-    if (l.x == 0 || l.shownAs == shownAs) return;  // above the highway: right for any number of players
+    if (l.counter != counter || p.x != l.set) l = {counter, p.x, 0, p.x, 0, 0};  // new, or the game placed it again
+    float room = slot ? slot_width(*slot) / 2 * 1920 / slot->size - kSoloHalfWidth : 1920;
+    if (l.shownAs == shownAs && l.room == room) return;
+    if (l.x == 0 && !versus) return;  // above the highway: right for any number of players
     if (shownAs) {
-        auto name = *(uintptr_t*)(g_base + RVA_SoloMoveString);
+        static const char16_t name[] = u"Solo Move";
         Il2CppObject* parent = ((ObjFn)(g_base + RVA_TransformGetParent))(rect, nullptr);
-        if (!name || (name & 1) || !unity_alive(parent)) return;
+        if (!p_string_new_utf16 || !unity_alive(parent)) return;
         auto find = (Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, void*))(g_base + RVA_TransformFind);
-        Il2CppObject* marker = find(parent, (Il2CppObject*)name, nullptr);
+        Il2CppObject* marker = find(parent, (Il2CppObject*)p_string_new_utf16(name, (int32_t)(std::size(name) - 1)), nullptr);
         if (!unity_alive(marker)) return;
         UnityVec2 m = position(marker, nullptr);
         if (!l.shownAs) l.dy = m.y - p.y;  // to undo when the game's layout is back
-        p = {m.x * solo_side(shownAs), m.y};
+        p = {std::min(m.x * solo_side(shownAs), room), m.y};
     } else {
         p = {l.x, p.y - l.dy};
     }
     ((void (*)(Il2CppObject*, UnityVec2, void*))(g_base + RVA_SetAnchoredPosition))(rect, p, nullptr);
     l.set = position(rect, nullptr).x;
-    l.shownAs = shownAs;
+    l.shownAs = shownAs, l.room = room;
 }
 
 // The multiplier ring hangs on a strut ("combo_back"), a flat picture always tilted 26.3 degrees:
@@ -291,6 +305,8 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     if (!unity_alive(gm) || at<uint8_t>(self, kPcReleased)) { orig_PlayerCameraUpdate(self, mi); return; }
     int players = at<int32_t>(gm, kGmPlayerCount);
     int pos = at<int32_t>(bp, kBpVisualIndex);
+    Il2CppObject* globals = at<Il2CppObject*>(gm, kGmGlobals);
+    bool versus = globals && at<int32_t>(globals, kGvGameMode) == kVersus;
     Seats seats;
     if (players == 3 || players == 4) seats = find_seats(gm);
     int local = seats.local;
@@ -310,7 +326,19 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
     if (!unity_alive(camera)) return;
     raise_highway(camera, ours && pos == local);
-    if (players == 3 || players == 4) place_solo_counter(bp, pos, players, (int)want), turn_ring_strut(bp, pos, players, !ours);
+    // The others fill the layout's places in the game's order, so when someone leaves the rest
+    // re-form. A last one stays on the side it was on.
+    static bool onRight[4];
+    Slot place{};
+    bool other = ours && pos != local;
+    if (other) {
+        int rank = 0;
+        for (int i = 0; i < pos; i++) rank += seats.other[i];
+        place = seats.others == 3 ? kSlots4[g_layout - 1][rank] : kSlots3[seats.others == 2 ? rank : onRight[pos] ? 1 : 0];
+        onRight[pos] = place.cx > 0.5f;
+        if (versus && place.bottom > 0) place.bottom = kVersusStackBottom;
+    }
+    if (players == 3 || players == 4) place_solo_counter(bp, pos, players, (int)want, versus, other ? &place : nullptr), turn_ring_strut(bp, pos, players, !ours);
     if ((players == 3 || players == 4) && (pos == local || local < 0)) {
         bool custom = usable && g_layout != kLayoutGame;
         move_score_box(gm, !custom ? kHudRaised : seats.others == 3 && g_layout == kLayoutCenterPairRight ? kHudLeft : kHudGame);
@@ -322,16 +350,7 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
         logf("highway layout: %s, %d highways, yours is number %d%s", kLayoutNames[g_layout], seats.others + 1, local + 1,
              seats.others + 1 < players ? " (someone left)" : "");
     }
-    if (pos == local) { place_highway(camera, nullptr); return; }
-    // The others fill the layout's places in the game's order, so when someone leaves the rest
-    // re-form. A last one stays on the side it was on.
-    static bool onRight[4];
-    int rank = 0;
-    for (int i = 0; i < pos; i++) rank += seats.other[i];
-    const Slot& slot = seats.others == 3 ? kSlots4[g_layout - 1][rank]
-                     : kSlots3[seats.others == 2 ? rank : onRight[pos] ? 1 : 0];
-    onRight[pos] = slot.cx > 0.5f;
-    place_highway(camera, &slot);
+    place_highway(camera, pos == local ? nullptr : &place);
 }
 
 // The camera code is only hooked while connected to a lobby: the hook goes in on a menu frame once
