@@ -693,6 +693,8 @@ static void background_frame_cap() {
     }
 }
 
+static void highways_follow_lobby(bool online, Il2CppObject* menu);  // fst_highways.h
+
 static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     ULONGLONG now = GetTickCount64();
     bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
@@ -738,6 +740,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     }
     sync_report_if_due();
     snap_expire();
+    highways_follow_lobby(online_client() != nullptr, self);
     background_frame_cap();
 }
 
@@ -777,19 +780,27 @@ static uint8_t* make_relay(uint8_t*& nearMem, void* target) {
 
 // Redirect a function's first `len` bytes (whole, position-independent
 // instructions) to `detour`; returns a trampoline that runs the original.
-static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void* detour) {
+// prepare_hook builds everything but leaves the target alone; writing `patch` there turns the hook on.
+static void* prepare_hook(uint8_t*& nearMem, uint8_t* target, size_t len, void* detour, uint8_t (&patch)[16]) {
     uint8_t* tramp = nearMem; nearMem += 32;
     std::copy_n(target, len, tramp);  // len <= 16, the slot is 32 bytes
     tramp[len] = 0xE9;
     *(int32_t*)(tramp + len + 1) = (int32_t)((target + len) - (tramp + len + 5));
     uint8_t* relay = make_relay(nearMem, detour);
-    uint8_t patch[16];
     patch[0] = 0xE9;
     *(int32_t*)(patch + 1) = (int32_t)(relay - (target + 5));
     for (size_t i = 5; i < len; i++) patch[i] = 0x90;
+    return tramp;
+}
+
+static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void* detour) {
+    uint8_t patch[16];
+    void* tramp = prepare_hook(nearMem, target, len, detour, patch);
     write_code(target, patch, len);
     return tramp;
 }
+
+#include "fst_highways.h"
 
 // ---------------------------------------------------------------- init
 static DWORD WINAPI init_thread(void*) {
@@ -1062,6 +1073,7 @@ static DWORD WINAPI init_thread(void*) {
     } else {
         logf("F9 hotkey code is not what FST expects; off");
     }
+    install_highways(nearMem);
     return 0;
 }
 
@@ -1092,6 +1104,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
         wcscpy_s(g_statusPath, path);
         if (wchar_t* slash = wcsrchr(g_statusPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_statusPath), L"FST.status");
+        wcscpy_s(g_iniPath, g_statusPath);
+        if (wchar_t* slash = wcsrchr(g_iniPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_iniPath), L"FST.ini");
         wcscpy_s(g_midCheckPath, g_statusPath);
         if (wchar_t* slash = wcsrchr(g_midCheckPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_midCheckPath), L"FST.midcheck");
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names

@@ -1,0 +1,255 @@
+// fst_highways.h: part of fst.cpp, split out only to keep files small. It is included by
+// fst.cpp at exactly this point and relies on everything declared before it there;
+// it is not a standalone header. Contents: the highway layouts for 3 and 4 players (F8).
+
+// ---------------------------------------------------------------- highway layouts
+// The game gives each player's camera a full-height column of the screen (1/n wide) and tilts
+// it by max(0, min(2(n-2), n-1)) for n players: nothing for 1 or 2, then a jump to 2 for three
+// and 3 for four. That raises the camera, stretches the frets and shrinks the HUD.
+// With one of FST's layouts on, this PC's player gets exactly the single-player view (a camera
+// told there is 1 player, drawing over the whole screen), so it sits in the middle at its normal
+// size. The others are told there are 2 players (same angle, frets and HUD as a two-player
+// highway) and are drawn smaller in the room left beside it. Only what is drawn changes.
+// This is for online play: with several players on this PC (or none, when spectating) there is no
+// main highway, so those songs always look as the game draws them, and so do one and two highways.
+// F8 during a song switches; FST.ini keeps the choice.
+static constexpr uintptr_t RVA_PlayerCameraUpdate = 0x29b150;  // void (PlayerCamera*, MI*)
+static const uint8_t kPlayerCameraUpdatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x50};  // push rbx; sub rsp, 0x50
+static constexpr uintptr_t RVA_CameraSetRect = 0x2873180;      // void (Camera*, Rect*, MI*)
+static constexpr uintptr_t RVA_CameraGetDepth = 0x2872ab0;     // float (Camera*, MI*)
+static constexpr uintptr_t RVA_ScreenGetWidth = 0x2889050;     // int (MI*)
+static constexpr uintptr_t RVA_ScreenGetHeight = 0x2888f00;    // int (MI*)
+// PlayerCamera fields
+static constexpr size_t kPcCountSerialized = 0x20, kPcCountShown = 0x24, kPcCount = 0x28, kPcMoving = 0x34,
+                        kPcPlayer = 0x38, kPcCamera = 0x80, kPcReleased = 0x9e;
+// BasePlayer, GameManager, player and profile fields
+static constexpr size_t kBpGameManager = 0x20, kBpPlayer = 0x88, kBpVisualIndex = 0xa0;
+static constexpr size_t kGmPlayers = 0x58, kGmPlayerCount = 0x190;
+static constexpr size_t kPlayerProfile = 0x10, kProfileIsRemote = 0xb1;
+
+template <class T> static void put(void* p, size_t off, T v) { *(T*)((uint8_t*)p + off) = v; }
+struct UnityRect { float x, y, w, h; };
+using SetRectFn = void (*)(Il2CppObject*, const UnityRect*, void*);
+static MenuUpdateFn orig_PlayerCameraUpdate;
+static SetRectFn game_CameraSetRect;
+static float (*game_CameraGetDepth)(Il2CppObject*, void*);
+static void (*unity_CameraSetDepth)(Il2CppObject*, float);  // the engine's own function; the game has no wrapper for it
+static GetIntFn game_ScreenWidth, game_ScreenHeight;
+
+// With four highways one side gets two of the others: "pair left" or "pair right".
+enum HighwayLayout { kLayoutGame = 0, kLayoutCenterPairLeft, kLayoutCenterPairRight, kLayoutRowPairLeft, kLayoutRowPairRight, kLayoutCount };
+static const char* const kLayoutNames[kLayoutCount] = {"default", "full-size center, pair left", "full-size center, pair right",
+                                                       "single row, pair left", "single row, pair right"};
+static int g_layout = kLayoutGame;
+static bool g_f8Down;
+static wchar_t g_iniPath[MAX_PATH];
+
+// Where a highway goes: middle (0..1 across), bottom (0..1 of the normal height), size (1 = a two-player highway).
+struct Slot { float cx, bottom, size; };
+// A highway of size 1 is 0.43 of the screen wide, which leaves 0.285 on each side of yours.
+// Two others: one on each side, the same in every layout.
+static const Slot kSlots3[3] = {{0.144f, 0, 0.67f}, {0.856f, 0, 0.67f}, {}};
+// Three others: [layout - 1][the other players, in the game's order]
+static const Slot kSlots4[kLayoutCount - 1][3] = {
+    // the pair is stacked; the score box is on the other side (move_score_box)
+    {{0.144f, 0, 0.5f}, {0.144f, 0.32f, 0.5f}, {0.856f, 0, 0.5f}},
+    {{0.144f, 0, 0.5f}, {0.856f, 0, 0.5f}, {0.856f, 0.32f, 0.5f}},
+    // in a row, as big as two fit on one side
+    {{0.071f, 0, 0.33f}, {0.214f, 0, 0.33f}, {0.856f, 0, 0.33f}},
+    {{0.144f, 0, 0.33f}, {0.786f, 0, 0.33f}, {0.929f, 0, 0.33f}},
+};
+
+static void load_layout() {
+    int v = (int)GetPrivateProfileIntW(L"highways", L"layout", kLayoutGame, g_iniPath);
+    g_layout = v >= 0 && v < kLayoutCount ? v : kLayoutGame;
+}
+
+// With fewer than three others the layouts are all the same, so F8 only goes between one of them (the one
+// used last) and the default there.
+static void next_layout(int others) {
+    static int lastCustom = kLayoutCenterPairLeft;
+    if (g_layout != kLayoutGame) lastCustom = g_layout;
+    if (others < 3) g_layout = g_layout == kLayoutGame ? lastCustom : kLayoutGame;
+    else g_layout = (g_layout + 1) % kLayoutCount;
+    const wchar_t value[2] = {(wchar_t)(L'0' + g_layout), 0};
+    bool saved = WritePrivateProfileStringW(L"highways", L"layout", value, g_iniPath) != 0;
+    logf("F8: highway layout: %s%s", kLayoutNames[g_layout], saved ? "" : " (couldn't save it to FST.ini)");
+}
+
+static void poll_layout_key(bool usable, int others) {
+    bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+    if (down && !g_f8Down && usable && window_is_ours()) next_layout(others);
+    g_f8Down = down;
+}
+
+// Who is in the song. local: the position (visualIndex) of this PC's player, -1 unless there is
+// exactly one. When an online player leaves, the game hides their highway and takes them out of
+// its player list, but keeps the player count and everyone's position.
+struct Seats { int local = -1, others = 0; bool other[4] = {}; };
+
+static Seats find_seats(Il2CppObject* gm) {
+    auto* players = at<Il2CppArray*>(gm, kGmPlayers);
+    Seats s;
+    int locals = 0;
+    for (uintptr_t i = 0; players && i < players->max_length; i++) {
+        auto* bp = at<Il2CppObject*>(players, kArrayData + i * sizeof(void*));
+        if (!unity_alive(bp)) continue;
+        Il2CppObject* player = at<Il2CppObject*>(bp, kBpPlayer);
+        Il2CppObject* profile = player ? at<Il2CppObject*>(player, kPlayerProfile) : nullptr;
+        int pos = at<int32_t>(bp, kBpVisualIndex);
+        if (!profile || pos < 0 || pos > 3) continue;
+        if (at<uint8_t>(profile, kProfileIsRemote)) s.others += !s.other[pos], s.other[pos] = true;
+        else s.local = pos, locals++;
+    }
+    if (locals != 1) s.local = -1;
+    return s;
+}
+
+// slot: null for this PC's player
+static void place_highway(Il2CppObject* camera, const Slot* slot) {
+    float width = (float)game_ScreenWidth(nullptr), height = (float)game_ScreenHeight(nullptr);
+    if (width <= 0 || height <= 0) return;
+    float full = width / height / (16.0f / 9.0f);  // the game's own height for every highway
+    UnityRect r{0, 0, 1, full};
+    if (slot) {
+        // A two-player highway's column is half the screen; at the edges, keep its middle where it belongs
+        float w = std::min({0.5f * slot->size, 2 * slot->cx, 2 * (1 - slot->cx)});
+        r = {slot->cx - w / 2, slot->bottom * full, w, slot->size * full};
+    }
+    game_CameraSetRect(camera, &r, nullptr);
+}
+
+// Highway cameras draw in order of depth. Yours is raised a little so it draws over the others.
+static Il2CppObject* g_raisedCamera;
+static float g_raisedFrom;
+static constexpr float kRaise = 0.5f;
+
+static void raise_highway(Il2CppObject* camera, bool raise) {
+    if (!unity_CameraSetDepth) return;
+    float depth = game_CameraGetDepth(camera, nullptr);
+    bool raised = camera == g_raisedCamera && depth == g_raisedFrom + kRaise;
+    if (raise == raised) return;
+    if (raise) g_raisedCamera = camera, g_raisedFrom = depth;
+    else g_raisedCamera = nullptr;
+    unity_CameraSetDepth(camera, raise ? depth + kRaise : g_raisedFrom);
+}
+
+// The score box is in the scene's "HUD" object, which the game puts at the same place on the right
+// for 3 and 4 players. When a stacked pair of highways is on the right, below it, FST puts it on
+// the left, where there is room. It is only ever moved between those two places, so a HUD anywhere else stays put.
+static constexpr uintptr_t RVA_GameObjectFind = 0x2892190;         // GameObject (string, MI*)
+static constexpr uintptr_t RVA_GameObjectGetTransform = 0x2892b20; // Transform (GameObject*, MI*)
+static constexpr uintptr_t RVA_GetLocalPosition = 0x28a1490;       // Vector3* (Vector3* result, Transform*, MI*)
+static constexpr uintptr_t RVA_SetLocalPosition = 0x28a1ab0;       // void (Transform*, Vector3*, MI*)
+static constexpr uintptr_t RVA_HudString = 0x3d08900;              // "HUD"; the game has loaded it by the time a song runs
+static constexpr float kHudRight = 0.9f, kHudLeft = -13.06f;       // x; the game's own place, and the mirrored one
+struct UnityVec3 { float x, y, z; };
+
+static void move_score_box(Il2CppObject* gm, bool left) {
+    static Il2CppObject *hud, *hudOf;
+    static ULONGLONG nextLook;
+    if (hudOf != gm || !unity_alive(hud)) {
+        ULONGLONG now = GetTickCount64();
+        if (hudOf == gm && now < nextLook) return;  // not there (some modes hide it); looking is slow
+        hudOf = gm, hud = nullptr, nextLook = now + 1000;
+        auto name = *(uintptr_t*)(g_base + RVA_HudString);
+        if (!name || (name & 1)) return;
+        Il2CppObject* go = ((ObjFn)(g_base + RVA_GameObjectFind))((Il2CppObject*)name, nullptr);
+        if (!unity_alive(go)) return;
+        hud = ((ObjFn)(g_base + RVA_GameObjectGetTransform))(go, nullptr);
+        if (!unity_alive(hud)) return;
+    }
+    UnityVec3 at;
+    ((UnityVec3* (*)(UnityVec3*, Il2CppObject*, void*))(g_base + RVA_GetLocalPosition))(&at, hud, nullptr);
+    if (std::abs(at.x - (left ? kHudRight : kHudLeft)) > 0.001f) return;
+    at.x = left ? kHudLeft : kHudRight;
+    ((void (*)(Il2CppObject*, UnityVec3*, void*))(g_base + RVA_SetLocalPosition))(hud, &at, nullptr);
+}
+
+static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
+    Il2CppObject* bp = at<Il2CppObject*>(self, kPcPlayer);
+    Il2CppObject* gm = unity_alive(bp) ? at<Il2CppObject*>(bp, kBpGameManager) : nullptr;
+    // kPcReleased: the game has stopped placing this camera itself
+    if (!unity_alive(gm) || at<uint8_t>(self, kPcReleased)) { orig_PlayerCameraUpdate(self, mi); return; }
+    int players = at<int32_t>(gm, kGmPlayerCount);
+    int pos = at<int32_t>(bp, kBpVisualIndex);
+    Seats seats;
+    if (players == 3 || players == 4) seats = find_seats(gm);
+    int local = seats.local;
+    bool usable = local >= 0 && local < players;
+    poll_layout_key(usable, seats.others);
+    bool ours = usable && g_layout != kLayoutGame && pos >= 0 && pos < players && (pos == local || seats.other[pos]);
+    float want = !ours ? (float)players : pos == local ? 1.0f : 2.0f;
+    if (players >= 3 && players <= 4 && at<float>(self, kPcCount) != want) {
+        // If the song's opening zoom is running, start it from one step out, as the game does
+        bool opening = at<uint8_t>(self, kPcMoving) != 0;
+        put<float>(self, kPcCountSerialized, want);
+        put<float>(self, kPcCount, want);
+        put<float>(self, kPcCountShown, opening ? want + 1 : want);
+        put<uint8_t>(self, kPcMoving, 1);  // makes the game's Update apply it
+    }
+    orig_PlayerCameraUpdate(self, mi);
+    Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
+    if (!unity_alive(camera)) return;
+    raise_highway(camera, ours && pos == local);
+    if (usable && pos == local)
+        move_score_box(gm, ours && seats.others == 3 && g_layout == kLayoutCenterPairRight);
+    if (!ours) return;
+    static int shownPlayers, shownLocal, shownOthers;
+    if (shownPlayers != players || shownLocal != local || shownOthers != seats.others) {
+        shownPlayers = players, shownLocal = local, shownOthers = seats.others;
+        logf("highway layout: %s, %d highways, yours is number %d%s", kLayoutNames[g_layout], seats.others + 1, local + 1,
+             seats.others + 1 < players ? " (someone left)" : "");
+    }
+    if (pos == local) { place_highway(camera, nullptr); return; }
+    // The others fill the layout's places in the game's order, so when someone leaves the rest
+    // re-form. A last one stays on the side it was on.
+    static bool onRight[4];
+    int rank = 0;
+    for (int i = 0; i < pos; i++) rank += seats.other[i];
+    const Slot& slot = seats.others == 3 ? kSlots4[g_layout - 1][rank]
+                     : kSlots3[seats.others == 2 ? rank : onRight[pos] ? 1 : 0];
+    onRight[pos] = slot.cx > 0.5f;
+    place_highway(camera, &slot);
+}
+
+// The camera code is only hooked while connected to a lobby: the hook goes in on a menu frame once
+// online, and comes out on the main menu or song select once offline, so offline songs run the
+// game's own code untouched. (Not on the pause menu: a song may still be on screen after a
+// disconnect.) Menus and cameras both update on the main thread, so nothing is running this code
+// while it changes.
+static uint8_t g_cameraPatch[16];
+static bool g_cameraReady, g_cameraHooked;
+
+static void highways_follow_lobby(bool online, Il2CppObject* menu) {
+    if (!g_cameraReady || online == g_cameraHooked || (!online && !is_scan_menu(menu))) return;
+    constexpr size_t len = sizeof kPlayerCameraUpdatePrologue;
+    uint8_t* up = (uint8_t*)(g_base + RVA_PlayerCameraUpdate);
+    if (memcmp(up, online ? kPlayerCameraUpdatePrologue : g_cameraPatch, len) != 0) {
+        g_cameraReady = false;
+        logf("highway camera code was changed by something else; highway layouts %s", online ? "off" : "left as they are");
+        return;
+    }
+    write_code(up, online ? g_cameraPatch : kPlayerCameraUpdatePrologue, len);
+    g_cameraHooked = online;
+    logf(online ? "online: highway layouts on (now: %s)" : "offline: highway layouts off, camera code restored", kLayoutNames[g_layout]);
+}
+
+static void install_highways(uint8_t*& nearMem) {
+    uint8_t* up = (uint8_t*)(g_base + RVA_PlayerCameraUpdate);
+    if (memcmp(up, kPlayerCameraUpdatePrologue, sizeof kPlayerCameraUpdatePrologue) != 0) {
+        logf("highway camera code is not what FST expects; highway layouts off");
+        return;
+    }
+    game_CameraSetRect = (SetRectFn)(g_base + RVA_CameraSetRect);
+    game_ScreenWidth = (GetIntFn)(g_base + RVA_ScreenGetWidth);
+    game_ScreenHeight = (GetIntFn)(g_base + RVA_ScreenGetHeight);
+    game_CameraGetDepth = (decltype(game_CameraGetDepth))(g_base + RVA_CameraGetDepth);
+    auto resolve = (void* (*)(const char*))GetProcAddress((HMODULE)g_base, "il2cpp_resolve_icall");
+    unity_CameraSetDepth = resolve ? (decltype(unity_CameraSetDepth))resolve("UnityEngine.Camera::set_depth") : nullptr;
+    if (!unity_CameraSetDepth) logf("camera depth function not found; highways may overlap in the game's order");
+    load_layout();
+    orig_PlayerCameraUpdate = (MenuUpdateFn)prepare_hook(nearMem, up, sizeof kPlayerCameraUpdatePrologue, (void*)hk_PlayerCameraUpdate, g_cameraPatch);
+    g_cameraReady = true;
+    logf("highway layouts ready for online songs with 3 or 4 highways (F8; now: %s)", kLayoutNames[g_layout]);
+}

@@ -358,7 +358,8 @@ path at the top of `build.bat`.
   bytes it expects to find there, and a comment on what the original code does. Three large parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
-  song-list upload) and `fst_native.h` (native MD5 and the native chart step)
+  song-list upload), `fst_native.h` (native MD5 and the native chart step) and `fst_highways.h`
+  (highway layouts for online songs, F8)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)
