@@ -355,7 +355,7 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does. Three large parts
+  bytes it expects to find there, and a comment on what the original code does. Four large parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
   song-list upload), `fst_native.h` (native MD5 and the native chart step) and `fst_highways.h`

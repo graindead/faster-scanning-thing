@@ -51,9 +51,10 @@ struct Slot { float cx, bottom, size; };
 static const Slot kSlots3[3] = {{0.144f, 0, 0.67f}, {0.856f, 0, 0.67f}, {}};
 // Three others: [layout - 1][the other players, in the game's order]
 static const Slot kSlots4[kLayoutCount - 1][3] = {
-    // the pair is stacked; the score box is on the other side (move_score_box)
-    {{0.144f, 0, 0.5f}, {0.144f, 0.32f, 0.5f}, {0.856f, 0, 0.5f}},
-    {{0.144f, 0, 0.5f}, {0.856f, 0, 0.5f}, {0.856f, 0.32f, 0.5f}},
+    // the pair is stacked, just far enough apart for the lower one's solo counter (its top is at 0.7
+    // of its height); the score box is on the other side (move_score_box)
+    {{0.144f, 0, 0.5f}, {0.144f, 0.36f, 0.5f}, {0.856f, 0, 0.5f}},
+    {{0.144f, 0, 0.5f}, {0.856f, 0, 0.5f}, {0.856f, 0.36f, 0.5f}},
     // in a row, as big as two fit on one side
     {{0.071f, 0, 0.33f}, {0.214f, 0, 0.33f}, {0.856f, 0, 0.33f}},
     {{0.144f, 0, 0.33f}, {0.786f, 0, 0.33f}, {0.929f, 0, 0.33f}},
@@ -134,36 +135,153 @@ static void raise_highway(Il2CppObject* camera, bool raise) {
     unity_CameraSetDepth(camera, raise ? depth + kRaise : g_raisedFrom);
 }
 
+static void (*p_gchandle_free)(uint32_t);
+
 // The score box is in the scene's "HUD" object, which the game puts at the same place on the right
-// for 3 and 4 players. When a stacked pair of highways is on the right, below it, FST puts it on
-// the left, where there is room. It is only ever moved between those two places, so a HUD anywhere else stays put.
+// for 3 and 4 players. FST moves it in two cases:
+// - a stacked pair of highways is on the right, below it: to the left, where there is room
+// - the game's own layout: up a little. The combo counter that drops out of the box at 50 notes
+//   otherwise covers the solo counter of the highway on the far right.
+// It is only ever moved between these places, so a HUD anywhere else stays put.
 static constexpr uintptr_t RVA_GameObjectFind = 0x2892190;         // GameObject (string, MI*)
 static constexpr uintptr_t RVA_GameObjectGetTransform = 0x2892b20; // Transform (GameObject*, MI*)
 static constexpr uintptr_t RVA_GetLocalPosition = 0x28a1490;       // Vector3* (Vector3* result, Transform*, MI*)
 static constexpr uintptr_t RVA_SetLocalPosition = 0x28a1ab0;       // void (Transform*, Vector3*, MI*)
 static constexpr uintptr_t RVA_HudString = 0x3d08900;              // "HUD"; the game has loaded it by the time a song runs
-static constexpr float kHudRight = 0.9f, kHudLeft = -13.06f;       // x; the game's own place, and the mirrored one
 struct UnityVec3 { float x, y, z; };
+struct HudPlace { float x, y; };                                   // 108 pixels per unit at 1080p
+static constexpr HudPlace kHudGame{0.9f, 3.0f}, kHudLeft{-13.06f, 3.0f}, kHudRaised{0.9f, 3.45f};
 
-static void move_score_box(Il2CppObject* gm, bool left) {
-    static Il2CppObject *hud, *hudOf;
+// A Unity object FST looks up and keeps between frames. Nothing in the game refers to that
+// particular wrapper, so the garbage collector may take it; a weak handle says when it has.
+struct KeptObject {
+    uint32_t handle = 0;
+    Il2CppObject* get() const { return handle ? p_gchandle_get_target(handle) : nullptr; }
+    void set(Il2CppObject* o) {
+        if (handle && p_gchandle_free) p_gchandle_free(handle);
+        handle = o ? p_gchandle_new_weakref(o, false) : 0;
+    }
+};
+
+static void move_score_box(Il2CppObject* gm, const HudPlace& to) {
+    static KeptObject kept;
+    static Il2CppObject* hudOf;
     static ULONGLONG nextLook;
+    Il2CppObject* hud = kept.get();
     if (hudOf != gm || !unity_alive(hud)) {
         ULONGLONG now = GetTickCount64();
         if (hudOf == gm && now < nextLook) return;  // not there (some modes hide it); looking is slow
-        hudOf = gm, hud = nullptr, nextLook = now + 1000;
+        hudOf = gm, nextLook = now + 1000;
+        kept.set(nullptr);
         auto name = *(uintptr_t*)(g_base + RVA_HudString);
         if (!name || (name & 1)) return;
         Il2CppObject* go = ((ObjFn)(g_base + RVA_GameObjectFind))((Il2CppObject*)name, nullptr);
         if (!unity_alive(go)) return;
         hud = ((ObjFn)(g_base + RVA_GameObjectGetTransform))(go, nullptr);
         if (!unity_alive(hud)) return;
+        kept.set(hud);
     }
     UnityVec3 at;
     ((UnityVec3* (*)(UnityVec3*, Il2CppObject*, void*))(g_base + RVA_GetLocalPosition))(&at, hud, nullptr);
-    if (std::abs(at.x - (left ? kHudRight : kHudLeft)) > 0.001f) return;
-    at.x = left ? kHudLeft : kHudRight;
+    auto is_at = [&](const HudPlace& p) { return std::abs(at.x - p.x) < 0.001f && std::abs(at.y - p.y) < 0.001f; };
+    if (is_at(to) || !(is_at(kHudGame) || is_at(kHudLeft) || is_at(kHudRaised))) return;
+    at.x = to.x, at.y = to.y;
     ((void (*)(Il2CppObject*, UnityVec3*, void*))(g_base + RVA_SetLocalPosition))(hud, &at, nullptr);
+}
+
+// The solo counter sits above the highway, unless the highway is longer than normal (or the accuracy
+// box is up): then the game puts it beside the highway, once, when the song loads (RVA 0x144d70), at
+//   x = "Solo Move" x / players * (players > 1 ? 1.9 : 1),  y = "Solo Move" y
+// "Solo Move" is an empty object next to it that only marks the place. After that the opening zoom
+// still moves the counter along, so its y ends up higher with more players.
+// A highway FST draws as if there were fewer players needs the x for that many, or the counter covers
+// notes. There is no zoom left to follow then, so the y is just the marker's, as in single player.
+static constexpr uintptr_t RVA_GetAnchoredPosition = 0x289a930;  // Vector2 (RectTransform*, MI*)
+static constexpr uintptr_t RVA_SetAnchoredPosition = 0x289b080;  // void (RectTransform*, Vector2, MI*)
+static constexpr uintptr_t RVA_ComponentGetTransform = 0x288fb10; // Transform (Component*, MI*)
+static constexpr uintptr_t RVA_TransformGetParent = 0x28a01f0;   // Transform (Transform*, MI*)
+static constexpr uintptr_t RVA_TransformFind = 0x28a00a0;        // Transform (Transform*, string, MI*)
+static constexpr uintptr_t RVA_SoloMoveString = 0x3cf3c58;       // "Solo Move"; loaded once the game has used it
+static constexpr size_t kBpSoloCounter = 0x58;
+struct alignas(8) UnityVec2 { float x, y; };
+
+static float solo_side(int players) { return (players > 1 ? 1.9f : 1.0f) / players; }
+
+static void place_solo_counter(Il2CppObject* bp, int pos, int players, int shownAs) {
+    // By position. x: where the game put it; dy: how far FST moved it up or down; set: the x it was
+    // left at; shownAs: 0 while it is where the game put it
+    static struct { Il2CppObject* counter; float x, dy, set; int shownAs; } last[4];
+    if (shownAs == players) shownAs = 0;
+    Il2CppObject* counter = at<Il2CppObject*>(bp, kBpSoloCounter);
+    if (pos < 0 || pos > 3 || !unity_alive(counter)) return;
+    Il2CppObject* rect = ((ObjFn)(g_base + RVA_ComponentGetTransform))(counter, nullptr);
+    if (!unity_alive(rect)) return;
+    auto position = (UnityVec2 (*)(Il2CppObject*, void*))(g_base + RVA_GetAnchoredPosition);
+    UnityVec2 p = position(rect, nullptr);
+    auto& l = last[pos];
+    if (l.counter != counter || p.x != l.set) l = {counter, p.x, 0, p.x, 0};  // new, or the game placed it again
+    if (l.x == 0 || l.shownAs == shownAs) return;  // above the highway: right for any number of players
+    if (shownAs) {
+        auto name = *(uintptr_t*)(g_base + RVA_SoloMoveString);
+        Il2CppObject* parent = ((ObjFn)(g_base + RVA_TransformGetParent))(rect, nullptr);
+        if (!name || (name & 1) || !unity_alive(parent)) return;
+        auto find = (Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, void*))(g_base + RVA_TransformFind);
+        Il2CppObject* marker = find(parent, (Il2CppObject*)name, nullptr);
+        if (!unity_alive(marker)) return;
+        UnityVec2 m = position(marker, nullptr);
+        if (!l.shownAs) l.dy = m.y - p.y;  // to undo when the game's layout is back
+        p = {m.x * solo_side(shownAs), m.y};
+    } else {
+        p = {l.x, p.y - l.dy};
+    }
+    ((void (*)(Il2CppObject*, UnityVec2, void*))(g_base + RVA_SetAnchoredPosition))(rect, p, nullptr);
+    l.set = position(rect, nullptr).x;
+    l.shownAs = shownAs;
+}
+
+// The multiplier ring hangs on a strut ("combo_back"), a flat picture always tilted 26.3 degrees:
+// right along the highway's edge for one or two players, but with three or four the camera makes the
+// edge steeper and the strut pokes into the highway. The game does turn the star power bar, on the
+// same edge, so in the game's own layout the strut takes that angle, and a length to match.
+static constexpr uintptr_t RVA_GetLocalEulerAngles = 0x28a1320;  // Vector3* (Vector3* result, Transform*, MI*)
+static constexpr uintptr_t RVA_SetLocalEulerAngles = 0x28a19b0;  // void (Transform*, Vector3*, MI*)
+static constexpr uintptr_t RVA_GetLocalScale = 0x28a15d0;        // Vector3* (Vector3* result, Transform*, MI*)
+static constexpr uintptr_t RVA_SetLocalScale = 0x28a1bf0;        // void (Transform*, Vector3*, MI*)
+static constexpr size_t kBpComboCounter = 0x38, kBpSpBar = 0x90;
+static constexpr float kStrutAngle = 26.3f, kStrutLength3 = 1.33f, kStrutLength4 = 1.5f;
+
+static void turn_ring_strut(Il2CppObject* bp, int pos, int players, bool gameLayout) {
+    static struct { Il2CppObject* combo; KeptObject strut; float angle = 0, scaleY = 0; } last[4];  // by position; the game's own angle and scale
+    Il2CppObject *combo = at<Il2CppObject*>(bp, kBpComboCounter), *spBar = at<Il2CppObject*>(bp, kBpSpBar);
+    if (pos < 0 || pos > 3 || !p_string_new_utf16 || !unity_alive(combo) || !unity_alive(spBar)) return;
+    auto get = [](uintptr_t rva, Il2CppObject* t) { UnityVec3 v; ((UnityVec3* (*)(UnityVec3*, Il2CppObject*, void*))(g_base + rva))(&v, t, nullptr); return v; };
+    auto set = [](uintptr_t rva, Il2CppObject* t, UnityVec3 v) { ((void (*)(Il2CppObject*, UnityVec3*, void*))(g_base + rva))(t, &v, nullptr); };
+    auto transform = (ObjFn)(g_base + RVA_ComponentGetTransform);
+    auto& l = last[pos];
+    Il2CppObject* strut = l.strut.get();
+    if (l.combo != combo || !unity_alive(strut)) {
+        static const char16_t path[] = u"streak_meter/combo_back";
+        if (l.combo == combo && l.scaleY == 0) return;  // looked already; this instrument has none
+        bool same = l.combo == combo;
+        l.combo = combo;
+        if (!same) l.scaleY = 0;
+        auto find = (Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, void*))(g_base + RVA_TransformFind);
+        strut = find(transform(combo, nullptr), (Il2CppObject*)p_string_new_utf16(path, (int32_t)(std::size(path) - 1)), nullptr);
+        if (!unity_alive(strut)) return;
+        l.strut.set(strut);
+        if (!same) l.angle = get(RVA_GetLocalEulerAngles, strut).z, l.scaleY = get(RVA_GetLocalScale, strut).y;
+    }
+    if (std::abs(l.angle - kStrutAngle) > 0.5f) return;  // not the strut FST knows
+    float angle = l.angle, scale = l.scaleY;
+    if (gameLayout) {
+        angle = get(RVA_GetLocalEulerAngles, transform(spBar, nullptr)).z;
+        if (angle < 5 || angle > 30) return;
+        scale *= players == 3 ? kStrutLength3 : kStrutLength4;
+    }
+    UnityVec3 a = get(RVA_GetLocalEulerAngles, strut);
+    if (std::abs(a.z - angle) > 0.05f) a.z = angle, set(RVA_SetLocalEulerAngles, strut, a);
+    UnityVec3 k = get(RVA_GetLocalScale, strut);
+    if (std::abs(k.y - scale) > 0.001f) k.y = scale, set(RVA_SetLocalScale, strut, k);
 }
 
 static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
@@ -192,8 +310,11 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
     if (!unity_alive(camera)) return;
     raise_highway(camera, ours && pos == local);
-    if (usable && pos == local)
-        move_score_box(gm, ours && seats.others == 3 && g_layout == kLayoutCenterPairRight);
+    if (players == 3 || players == 4) place_solo_counter(bp, pos, players, (int)want), turn_ring_strut(bp, pos, players, !ours);
+    if ((players == 3 || players == 4) && (pos == local || local < 0)) {
+        bool custom = usable && g_layout != kLayoutGame;
+        move_score_box(gm, !custom ? kHudRaised : seats.others == 3 && g_layout == kLayoutCenterPairRight ? kHudLeft : kHudGame);
+    }
     if (!ours) return;
     static int shownPlayers, shownLocal, shownOthers;
     if (shownPlayers != players || shownLocal != local || shownOthers != seats.others) {
@@ -244,6 +365,7 @@ static void install_highways(uint8_t*& nearMem) {
     game_CameraSetRect = (SetRectFn)(g_base + RVA_CameraSetRect);
     game_ScreenWidth = (GetIntFn)(g_base + RVA_ScreenGetWidth);
     game_ScreenHeight = (GetIntFn)(g_base + RVA_ScreenGetHeight);
+    p_gchandle_free = (decltype(p_gchandle_free))GetProcAddress((HMODULE)g_base, "il2cpp_gchandle_free");
     game_CameraGetDepth = (decltype(game_CameraGetDepth))(g_base + RVA_CameraGetDepth);
     auto resolve = (void* (*)(const char*))GetProcAddress((HMODULE)g_base, "il2cpp_resolve_icall");
     unity_CameraSetDepth = resolve ? (decltype(unity_CameraSetDepth))resolve("UnityEngine.Camera::set_depth") : nullptr;
