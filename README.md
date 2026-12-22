@@ -21,6 +21,8 @@ What it changes:
   (Truss, for one) can ask for one too.
 - When you join a server, your song list is sent to it all at once instead of over about 600
   frames (on 6161 the server had answered for it in 0.5–1.4 s instead of about 20 s).
+- In online songs with 2 to 4 players, F8 keeps your highway in the middle at its single-player
+  size, with the others smaller beside it (see [Highway layouts](#highway-layouts)).
 - While the game is in the background, it's capped at 60 fps.
 - The results of every song you play are kept, so Truss can show where you miss notes even in
   songs you played while it was closed (see [Play history](#play-history)).
@@ -81,8 +83,10 @@ readers help in proportion to how many of your charts are `.mid` (about 9,200 he
 
 FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
 took, `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)), `FST.midcheck`
-(see [How it works](#how-it-works)) and `FST.plays` (see [Play history](#play-history)). To
-uninstall, delete `winhttp.dll` (and `FST.log`, `FST.status`, `FST.midcheck` and `FST.plays`).
+(see [How it works](#how-it-works)), `FST.plays` (see [Play history](#play-history)) and, once
+you've pressed F8 in an online song, `FST.ini` (see [Highway layouts](#highway-layouts)). To
+uninstall, delete `winhttp.dll` (and `FST.log`, `FST.status`, `FST.midcheck`, `FST.plays` and
+`FST.ini`).
 
 The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
 v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
@@ -156,6 +160,23 @@ For anyone writing such a program:
   request while a scan runs replaces `scanning` with its refusal; the scan still ends with `done`.
 
 FST never acts on anything else in the file, and nothing but the event starts a scan.
+
+## Highway layouts
+
+With 2 to 4 players the game squeezes the highways together, and with 3 or 4 it tilts them too.
+Press F8 during an online song to switch between the game's layout and these:
+
+| Players | Layouts |
+|---|---|
+| 2 | your highway in the middle, the other on its left or right |
+| 3 | your highway in the middle, one on each side |
+| 4 | your highway in the middle, two on one side (left or right; stacked or in a row) and one on the other |
+
+Your highway looks exactly as it does in single player, and the others are smaller. The choice is
+kept in `FST.ini` and used for every lobby size. Songs with several players on one PC, and songs
+you only watch, keep the game's layout.
+
+The layouts have been tested with simulated lobbies, not yet in a real one.
 
 ## Play history
 

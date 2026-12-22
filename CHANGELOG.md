@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.1.0
+
+- **Highway layouts for online songs (F8).** With 2 to 4 players the game squeezes the highways
+  together, and with 3 or 4 it tilts them too. Press F8 during an online song to keep your highway
+  in the middle, the same as in single player, with the others smaller beside it. With 4 players
+  there are four layouts to go through; F8 also goes back to the game's own, which is what you get
+  until you press it. Your choice is kept in `FST.ini`. Songs with several players on one PC aren't
+  changed.
+- In the game's own layout for online songs with 3 or 4 players, the score box no longer covers
+  the solo counter of the highway on the far right, and the multiplier ring's strut follows the
+  highway's edge.
+- **Play history.** Clone Hero only keeps the results of the last song you played. FST now adds
+  each one to `FST.plays`, next to the dll, so Truss v0.1.61 and later can show the notes you
+  missed in songs you played while it was closed. The game's file is only read, and nothing leaves
+  your computer. `FST_PLAYS=0` turns it off.
+- The layouts were tested with simulated lobbies, not yet in a real one. The play history was
+  tested with a results file put in place, not yet with a song played to the end.
+
 ## v2.0.0
 
 - **For Clone Hero v1.1.0.6169.** Every address FST uses was moved to the new build. Players still
