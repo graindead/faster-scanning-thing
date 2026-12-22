@@ -22,6 +22,8 @@ What it changes:
 - When you join a server, your song list is sent to it all at once instead of over about 600
   frames (on 6161 the server had answered for it in 0.5–1.4 s instead of about 20 s).
 - While the game is in the background, it's capped at 60 fps.
+- The results of every song you play are kept, so Truss can show where you miss notes even in
+  songs you played while it was closed (see [Play history](#play-history)).
 - Songs whose files have paths of 260 characters or more load, if Windows' long paths setting
   is on (see [Long paths](#long-paths)). Without FST the game lists them in `badsongs.txt`.
 
@@ -78,9 +80,9 @@ readers help in proportion to how many of your charts are `.mid` (about 9,200 he
 3. Start Clone Hero.
 
 FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
-took, `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)) and `FST.midcheck`
-(see [How it works](#how-it-works)). To uninstall, delete `winhttp.dll` (and `FST.log`,
-`FST.status` and `FST.midcheck`).
+took, `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)), `FST.midcheck`
+(see [How it works](#how-it-works)) and `FST.plays` (see [Play history](#play-history)). To
+uninstall, delete `winhttp.dll` (and `FST.log`, `FST.status`, `FST.midcheck` and `FST.plays`).
 
 The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
 v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
@@ -155,6 +157,18 @@ For anyone writing such a program:
 
 FST never acts on anything else in the file, and nothing but the event starts a scan.
 
+## Play history
+
+After each song, Clone Hero writes its results to `scorestats.json`: your score, how many notes
+you hit in each section and so on. It only ever holds the last song. FST copies each one to
+`FST.plays`, next to the dll, one play to a line, and Truss adds them to Missed notes the next
+time it's open.
+
+FST only reads the game's file, on a low-priority thread that looks once a second whether it has
+changed, and nothing leaves your computer. If the game closes right after a song, that play is
+added the next time it starts. When `FST.plays` is over 8 MB (roughly 1,500 plays) as the game
+starts, the oldest half is dropped. `FST_PLAYS=0` turns this off.
+
 ## Sending your song list online
 
 When you join a server, the game sends it your whole song list in batches of 50, one batch per
@@ -206,14 +220,16 @@ starting the game:
 | `FST_MIDSCAN` | on | `0` turns off FST's own reading of `.mid` charts; `check` reads every chart both ways and compares (slower, for testing) |
 | `FST_CHARTSCAN` | on | the same for `.chart` charts |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
+| `FST_PLAYS` | on | `0` turns off the play history (see [Play history](#play-history)) |
 | `FST_LONGPATHS` | on | `0` turns off long path support (see [Long paths](#long-paths)) |
 
 ## Game version
 
 FST v2.0.0 and later only work with Clone Hero v1.1.0.6169; for v1.1.0.6161, use FST v1.9.0. FST
 patches the game in specific places, so it checks the game build first. On any other version it
-writes a line in its log and does nothing, and the game runs normally. A new Clone Hero version
-needs a matching FST update.
+writes a line in its log and changes nothing in it, and the game runs normally. A new Clone Hero version
+needs a matching FST update. Two things don't depend on the game's build and stay on: long paths
+and the play history.
 
 ## How it works
 
@@ -355,11 +371,11 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does. Four large parts
+  bytes it expects to find there, and a comment on what the original code does. Five large parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
-  song-list upload), `fst_native.h` (native MD5 and the native chart step) and `fst_highways.h`
-  (highway layouts for online songs, F8)
+  song-list upload), `fst_native.h` (native MD5 and the native chart step), `fst_highways.h`
+  (highway layouts for online songs, F8) and `fst_plays.h` (the play history)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)

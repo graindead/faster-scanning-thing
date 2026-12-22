@@ -26,8 +26,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#include <shlobj.h>
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shell32.lib")
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -1095,6 +1097,8 @@ static void enable_long_paths() {
     else logf("long paths: Windows' \"Enable Win32 long paths\" setting is off, so songs with paths of 260+ characters still won't load");
 }
 
+#include "fst_plays.h"
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
@@ -1108,9 +1112,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         if (wchar_t* slash = wcsrchr(g_iniPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_iniPath), L"FST.ini");
         wcscpy_s(g_midCheckPath, g_statusPath);
         if (wchar_t* slash = wcsrchr(g_midCheckPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_midCheckPath), L"FST.midcheck");
+        wcscpy_s(g_playsPath, g_statusPath);
+        if (wchar_t* slash = wcsrchr(g_playsPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_playsPath), L"FST.plays");
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
         enable_long_paths();
+#ifndef FST_ONLY_F9
+        start_plays();
+#endif
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;
