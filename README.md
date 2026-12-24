@@ -14,8 +14,9 @@ Clone Hero folder.
 
 What it changes:
 
-- Song scans take less time: with about 32,000 charts, a full scan takes 11.7 s and a rescan
-  2.5 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache holds the same songs as without FST, minus the repeated names each rescan adds (see
+- Song scans take less time: with about 32,000 charts, a full scan takes about 40 s and a
+  rescan 2.5 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache
+  holds the same songs as without FST, minus the repeated names each rescan adds (see
   [How it works](#how-it-works)).
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
@@ -38,18 +39,18 @@ here now, which is newer than the v2.1.0 download:
 
 | | Time |
 |---|---|
-| Full scan | 11.7 s |
+| Full scan | about 40 s |
 | F9 rescan | 2.5 s |
 | Loading the song cache when the game starts | 0.16 s |
 
 - **Full scan:** no song cache, from starting the game until the cache is written, with the song
-  files already in memory from an earlier scan. The first one after turning the PC on takes longer,
-  because every file has to come from the drive.
+  files read from the drive. Most of that is Windows Defender checking each file as it's opened.
 - **F9 rescan:** with the song cache already there and nothing changed, from pressing F9 to the end
   of the scan. The first one with a new FST version took 3.2 s.
 - **Loading the song cache:** part of every start of the game.
 
-How long they take for you depends on your library, your CPU and your drive.
+How long they take for you depends on your library, your CPU and your drive. FST slows down when the
+PC is busy with something else, such as a stream, so a full scan takes longer then.
 
 ## Install
 
@@ -250,8 +251,12 @@ it's empty. When there is something to reuse, the game's own code handles it.
 of the scan, in the same order, and the game gets the same bytes from memory instead of waiting on
 the disk. They also compute each chart's MD5 and run FST's chart readers (below) on it, so the
 scan only has to pick up the answer, after checking the bytes are identical. Each file is handed
-over once. If the scan gets ahead of them, they skip to where it is. Anything that wasn't read ahead is read by the game as
-usual, and `song.ini` is still decoded by the game's own code.
+over once. If the scan gets ahead of them, they skip to where it is. Anything that wasn't read
+ahead is read by the game as usual, and `song.ini` is still decoded by the game's own code.
+
+A virus scanner checks each file as it's opened, which can keep about one CPU core busy for every
+thread that reads. So FST looks at how busy the whole PC is ten times a second: under 40% it lets
+one more thread read (up to 8), over 50% one fewer, down to a single one.
 
 **Folder listings.** For each song folder the scan asks Windows for the list of files in it.
 FST has already listed that folder, in the listing described next or on the background threads from

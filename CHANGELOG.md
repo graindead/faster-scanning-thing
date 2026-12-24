@@ -8,11 +8,14 @@
   MB to 13.5 MB on the first rescan. With 32,000 charts, loading the cache when the game starts now
   takes 0.16 s and an F9 rescan 2.5 s. `FST_NAMES=0` turns it off.
 - **Reading ahead keeps up on slow reads.** When the scan got ahead of the threads that read song
-  files for it, they went on reading folders it had already passed. They now skip ahead, there are
-  up to 16 of them instead of 8, and they no longer list each folder a second time.
+  files for it, they went on reading folders it had already passed. They now skip ahead, and
+  they no longer list each folder a second time.
+- **Scans leave room for other programs.** Windows Defender checks each song file as it's opened and
+  can use a whole CPU core for every thread that reads. FST now watches how busy the PC is and reads
+  with fewer threads as it gets busier, aiming to keep it at about half.
 - The listing of the Songs folder is quicker to take and to look things up in, and a full scan
-  compares one chart in 512 with the game's own reader instead of one in 64. With 32,000 charts and
-  the song files already in memory, a full scan now takes 11.7 s from starting the game.
+  compares one chart in 512 with the game's own reader instead of one in 64. With 32,000 charts
+  read from the drive, a full scan takes about 40 s from starting the game.
 - Fixed: `song.ini` files the game writes late in a rescan could be saved in the song cache with
   their old time, so the next scan read those songs again.
 - Fixed: the folder listing FST keeps during a scan could be cleared while in use if the PC went to

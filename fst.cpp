@@ -528,7 +528,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
                     ok[j] = GetFileAttributesExW((LPCWSTR)paths[j].c_str(), GetFileExInfoStandard, &data[j]) != 0;
                 }
         };
-        unsigned n = std::max(2u, std::min(16u, std::thread::hardware_concurrency()));
+        unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
         n = std::min(n, (unsigned)(ask.size() / 64 + 1));
         std::vector<std::thread> ths;
         for (unsigned i = 0; i < n; i++) ths.emplace_back(work);

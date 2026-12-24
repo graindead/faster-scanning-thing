@@ -80,6 +80,11 @@ struct Prefetch {
     int wokenAt = -1;    // consumer when the workers were last woken
     int idle = 0;        // workers waiting on cv
     int wanted = -1;     // folder the scan is waiting for
+    int active = 0;      // workers reading a folder now
+    int allowed = 2;     // how many may (pf_pace)
+    int mostActive = 0;
+    ULONGLONG pacedAt = 0, cpuIdle = 0, cpuAll = 0;  // for pf_pace
+    double busySum = 0; int busyCount = 0;
     bool stop = false;
     std::vector<std::thread> ths;
     uint64_t waits = 0;
@@ -176,6 +181,30 @@ static bool pf_list(const std::u16string& folder, std::vector<std::u16string>& n
     return all;
 }
 
+// Keeps the whole PC at about half busy or less while the scan reads ahead. Opening a file that
+// isn't in memory makes the virus scanner check it, which keeps about one core busy per worker, at
+// the scanner's own priority: a thread per core would leave nothing for other programs (a stream,
+// say). So the number of workers follows how busy the PC is, whoever is using it. Call with p->mu held.
+static constexpr double kBusyMore = 0.40, kBusyLess = 0.50;
+static void pf_pace(Prefetch* p) {
+    ULONGLONG now = GetTickCount64();
+    if (now - p->pacedAt < 100) return;
+    FILETIME fi, fk, fu;
+    if (!GetSystemTimes(&fi, &fk, &fu)) return;
+    auto t = [](const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+    ULONGLONG idle = t(fi), all = t(fk) + t(fu);  // kernel time includes idle time
+    if (p->pacedAt && all > p->cpuAll) {
+        double busy = 1.0 - std::min(1.0, (double)(idle - p->cpuIdle) / (double)(all - p->cpuAll));
+        p->busySum += busy;
+        p->busyCount++;
+        if (busy > kBusyLess) p->allowed = std::max(1, busy > 0.7 ? p->allowed / 2 : p->allowed - 1);
+        else if (busy < kBusyMore && p->allowed < (int)p->ths.size() && p->active + 1 >= p->allowed) { p->allowed++; p->cv.notify_one(); }
+    }
+    p->pacedAt = now;
+    p->cpuIdle = idle;
+    p->cpuAll = all;
+}
+
 static void pf_worker(Prefetch* p) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // the scan itself comes first on a busy PC
     for (;;) {
@@ -185,14 +214,16 @@ static void pf_worker(Prefetch* p) {
             std::unique_lock<std::mutex> lk(p->mu);
             for (;;) {
                 if (p->stop) return;
+                pf_pace(p);
                 if (p->next <= p->consumer) p->next = p->consumer + 1;  // the scan got ahead: don't read what it has passed
                 if (p->next >= (int)p->slots.size()) return;
-                if (p->next <= p->consumer + kAheadFolders && p->bytes < kMaxBytes) break;
+                if (p->active < p->allowed && p->next <= p->consumer + kAheadFolders && p->bytes < kMaxBytes) break;
                 p->idle++;
                 p->cv.wait(lk);
                 p->idle--;
             }
             i = p->next++;
+            p->mostActive = std::max(p->mostActive, ++p->active);
             p->slots[i].state = PfSlot::kReading;
             if (!p->spare.empty()) { buf = std::move(p->spare.back()); p->spare.pop_back(); }
         }
@@ -217,6 +248,7 @@ static void pf_worker(Prefetch* p) {
         bool wake;
         {
             std::lock_guard<std::mutex> lk(p->mu);
+            p->active--;
             if (!listed) slot.names = std::move(listing);
             if (i >= p->consumer - 2) { slot.files = std::move(files); p->bytes += bytes; slot.state = PfSlot::kDone; }
             else slot.state = PfSlot::kPassed;
@@ -337,11 +369,13 @@ static void pf_start(Il2CppObject* scanner) {
     pf_fill_slots(p);
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
-    // Files Windows hasn't cached are mostly waiting, so more threads help, but past one per core they
-    // gain about 10% and make other programs lag (every open also goes through the virus scanner).
-    unsigned n = std::max(4u, std::min(16u, std::thread::hardware_concurrency()));
+    // At most this many; pf_pace decides how many of them read at a time.
+    unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
     n = std::min(n, (unsigned)(p->folders.size() / 8 + 2));
-    for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
+    {
+        std::lock_guard<std::mutex> lk(p->mu);  // the workers look at ths
+        for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
+    }
     g_pf = p;
     logf("prefetch: started for %zu folders on %u threads (%zu already in the song cache)", p->folders.size(), n, all - p->folders.size());
 }
@@ -356,6 +390,7 @@ static void pf_stop() {
     logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu, waited for %llu; folder listings served %llu, listed by the game %llu",
          (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
          (unsigned long long)p->misses, (unsigned long long)p->waits, (unsigned long long)p->listServed, (unsigned long long)p->listMiss);
+    logf("prefetch: up to %d threads read at a time; the PC was %.0f%% busy on average", p->mostActive, p->busyCount ? 100 * p->busySum / p->busyCount : 0.0);
     delete p;
 }
 
@@ -656,7 +691,7 @@ static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
         while (n > 3 && (r[n - 1] == u'\\' || r[n - 1] == u'/')) n--;
         q.emplace_back(r.substr(0, n));
     }
-    const unsigned n = std::max(2u, std::min(12u, std::thread::hardware_concurrency()));
+    const unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
     std::vector<std::vector<std::pair<std::u16string, SnapDir>>> found(n);
     // Each thread works through the folders it finds itself and only shares when another has run dry.
     auto worker = [&](unsigned me) {
