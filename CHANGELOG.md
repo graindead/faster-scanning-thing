@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## v2.2.0
 
+- **Scans leave room for other programs.** Windows Defender checks each song file as it's opened and
+  can use a whole CPU core for every thread that reads. FST now watches how busy the PC is and reads
+  with fewer threads as it gets busier, aiming to keep it at about half.
 - **Smaller song cache after many rescans.** Every rescan makes the game add second copies of song,
   artist, album and other names to its song cache, and it never removes them. FST now drops the
   copies before the cache is saved. One cache that had been through about 300 rescans went from 43.6
@@ -10,9 +13,6 @@
 - **Reading ahead keeps up on slow reads.** When the scan got ahead of the threads that read song
   files for it, they went on reading folders it had already passed. They now skip ahead, and
   they no longer list each folder a second time.
-- **Scans leave room for other programs.** Windows Defender checks each song file as it's opened and
-  can use a whole CPU core for every thread that reads. FST now watches how busy the PC is and reads
-  with fewer threads as it gets busier, aiming to keep it at about half.
 - The listing of the Songs folder is quicker to take and to look things up in, and a full scan
   compares one chart in 512 with the game's own reader instead of one in 64. With 32,000 charts
   read from the drive, a full scan takes about 40 s from starting the game.

@@ -34,8 +34,8 @@ Everything else in the game is left alone.
 
 ## Speed
 
-With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169. These are for the code
-here now, which is newer than the v2.1.0 download:
+With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169 with FST
+v2.2.0:
 
 | | Time |
 |---|---|
@@ -46,7 +46,7 @@ here now, which is newer than the v2.1.0 download:
 - **Full scan:** no song cache, from starting the game until the cache is written, with the song
   files read from the drive. Most of that is Windows Defender checking each file as it's opened.
 - **F9 rescan:** with the song cache already there and nothing changed, from pressing F9 to the end
-  of the scan. The first one with a new FST version took 3.2 s.
+  of the scan. The first one with a new FST version takes about 4 s, for its self-checks.
 - **Loading the song cache:** part of every start of the game.
 
 How long they take for you depends on your library, your CPU and your drive. FST slows down when the
