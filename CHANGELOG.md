@@ -4,16 +4,15 @@
 
 - **Smaller song cache after many rescans.** Every rescan makes the game add second copies of song,
   artist, album and other names to its song cache, and it never removes them. FST now drops the
-  copies before the cache is saved. One cache that had been through about 300 rescans went from
-  43.6 MB to 13.5 MB on the first rescan; loading it when the game starts went from 0.77 s to
-  0.16 s, and an F9 rescan from 3.7 s to 2.5 s with the changes below (32,000 charts).
-  `FST_NAMES=0` turns it off.
+  copies before the cache is saved. One cache that had been through about 300 rescans went from 43.6
+  MB to 13.5 MB on the first rescan. With 32,000 charts, loading the cache when the game starts now
+  takes 0.16 s and an F9 rescan 2.5 s. `FST_NAMES=0` turns it off.
 - **Reading ahead keeps up on slow reads.** When the scan got ahead of the threads that read song
   files for it, they went on reading folders it had already passed. They now skip ahead, there are
   up to 16 of them instead of 8, and they no longer list each folder a second time.
 - The listing of the Songs folder is quicker to take and to look things up in, and a full scan
-  compares one chart in 512 with the game's own reader instead of one in 64. With the song files
-  already in memory, a full scan went from 13.1 s to 11.7 s from starting the game.
+  compares one chart in 512 with the game's own reader instead of one in 64. With 32,000 charts and
+  the song files already in memory, a full scan now takes 11.7 s from starting the game.
 - Fixed: `song.ini` files the game writes late in a rescan could be saved in the song cache with
   their old time, so the next scan read those songs again.
 - Fixed: the folder listing FST keeps during a scan could be cleared while in use if the PC went to
@@ -43,24 +42,18 @@
 
 - **For Clone Hero v1.1.0.6169.** Every address FST uses was moved to the new build. Players still
   on v1.1.0.6161 should keep FST v1.9.0; on any other build FST does nothing, as before.
-- Features and results are the same as v1.9.0. On a 31,000-chart library, a full scan took 17 s
-  from starting the game (about 126 s for the game's own scan) and an F9 rescan 2.9 s (9.1 s),
-  with the same `songcache.bin` as the game's own scan.
+- Features and results are the same as v1.9.0, with the same `songcache.bin` as the game's own scan.
 - In 6169 the song-list upload has its chunk sender built into the game's per-frame pump; FST
   still replaces the pump with one that sends the whole list at once.
 
 ## v1.9.0
 
-- **Full scans about 4 s faster.** On a 31,000-chart library a full scan went from 16.9 s to
-  12.7 s from starting the game (from the start of the scan itself, about 8 s), with the same
-  `songcache.bin`:
+- **Faster full scans**, with the same `songcache.bin`:
   - For every song the scan adds, the game asks Windows whether its folder is a folder. FST now
-    answers from the folder listing it takes when a scan starts. The scan loop went from 10.9 s
-    to about 7.7 s.
-  - When writing the song cache, FST now takes file times from that listing on full scans too,
-    not only for songs taken from the cache. The only files a scan changes are the `song.ini`
-    files the game writes `song_length` into; FST notes those and asks Windows about them. That
-    step went from 0.7 s to 0.12 s.
+    answers from the folder listing it takes when a scan starts.
+  - When writing the song cache, FST now takes file times from that listing on full scans too, not
+    only for songs taken from the cache. The only files a scan changes are the `song.ini` files the
+    game writes `song_length` into; FST notes those and asks Windows about them.
 - Both check their first 300 answers per game session against the game or Windows, and any
   difference turns them off until the game restarts.
 
@@ -77,44 +70,37 @@
 
 ## v1.7.6
 
-- **Faster rescans.** On a 31,000-chart library an F9 rescan went from 3.6 s to 2.5 s, with the
-  same `songcache.bin`:
+- **Faster rescans**, with the same `songcache.bin`:
   - The game's folder collection asks Windows whether every song folder it finds exists (about
-    33,000 times). FST answers from the folder listing it already takes when a scan starts. Folder
-    collection went from 0.8 s to 0.2 s.
+    33,000 times). FST answers from the folder listing it already takes when a scan starts.
   - When writing the song cache, the game looks up the times of every `song.ini` and chart (about
     64,000 files). For songs taken from the cache, which the scan didn't read or change, FST now
-    uses the times from that same folder listing and only asks Windows about the rest. That step
-    went from 0.56 s to 0.12 s.
+    uses the times from that same folder listing and only asks Windows about the rest.
 - Both check their first 300 answers per game session against Windows, and any difference turns
   them off until the game restarts.
 
 ## v1.7.5
 
-- **Full scans about 10 s faster.** FST used to read song files ahead of the scan on one
-  background thread. Now that the chart readers made the scan itself faster, that thread fell
-  behind, and the scan read about 22,000 files and computed their MD5s itself. FST now reads ahead
-  on several threads, and also runs its `.mid` / `.chart` readers there, so the scan just picks up
-  the answer (only after checking the bytes are identical). On a 31,000-chart library, the scan loop
-  went from 20.8 s to 10–11 s and a full scan from 26.5 s to 16–17 s, with the same
-  `songcache.bin` and `badsongs.txt`.
-- The folder walk's self-check (the first scan of each session walked the Songs folders the
-  game's way too, to compare) is now kept in `FST.midcheck` like the chart self-checks, so it runs
-  once per FST version instead of once per session. That saves about 1.3 s on the first scan.
-- **Reading ahead works on rescans too.** On a rescan the game only re-reads folders that aren't
-  in the song cache (new songs, changed ones, duplicates), but the read-ahead started from the
-  first folder and never caught up with the ones the game wanted. It now skips folders already in
-  the cache. On a 31,000-chart library an F9 rescan went from 3.8 s to 3.6 s.
+- **Faster full scans.** FST used to read song files ahead of the scan on one background thread. Now
+  that the chart readers made the scan itself faster, that thread fell behind, and the scan read
+  about 22,000 files and computed their MD5s itself. FST now reads ahead on several threads, and
+  also runs its `.mid` / `.chart` readers there, so the scan just picks up the answer (only after
+  checking the bytes are identical). The `songcache.bin` and `badsongs.txt` are the same.
+- The folder walk's self-check (the first scan of each session walked the Songs folders the game's
+  way too, to compare) is now kept in `FST.midcheck` like the chart self-checks, so it runs once per
+  FST version instead of once per session.
+- **Reading ahead works on rescans too.** On a rescan the game only re-reads folders that aren't in
+  the song cache (new songs, changed ones, duplicates), but the read-ahead started from the first
+  folder and never caught up with the ones the game wanted. It now skips folders already in the
+  cache.
 
 ## v1.7.4
 
 - **Faster scans of `.chart` charts.** Like `.mid` charts since v1.7.0, FST now reads which
   difficulties each instrument has, whether drums are pro, and whether there are lyrics straight
-  from `notes.chart`, instead of the game building every note. On a 31,000-chart library (about
-  22,500 of them `.chart`), a full scan went from 33.0 s to 25.3 s, with the same
-  `songcache.bin` and `badsongs.txt`. Charts that are unusual in any way (not plain UTF-8,
-  malformed lines, odd lyric events) are still read by the game; on the test library that was 18
-  charts.
+  from `notes.chart`, instead of the game building every note. The `songcache.bin` and
+  `badsongs.txt` are the same. Charts that are unusual in any way (not plain UTF-8, malformed lines,
+  odd lyric events) are still read by the game; on the test library that was 18 charts.
 - The `.chart` reading has its own self-check, kept in `FST.midcheck` like the `.mid` one, and
   its own setting: `FST_CHARTSCAN=0` turns it off, and `FST_CHARTSCAN=check` compares every
   chart.
@@ -135,11 +121,9 @@
   with this version, later sessions skip straight to FST's reader. One `.mid` chart in 64 is
   still compared, and any difference resets the count and switches FST's reader off until the
   game restarts.
-- **Startup no longer lists the whole Songs folder for a few file checks.** When the game loaded
-  its song cache at startup and checked even a handful of song files, FST listed every song
-  folder first (about half a second on a 31,000-chart library) to answer them. It now asks
-  Windows directly until 500 files have been checked. Loading the cache at startup went from
-  1.2 s to 0.7 s with a cache that needed 71 such checks.
+- **Startup no longer lists the whole Songs folder for a few file checks.** When the game loaded its
+  song cache at startup and checked even a handful of song files, FST listed every song folder first
+  to answer them. It now asks Windows directly until 500 files have been checked.
 
 ## v1.7.2
 
@@ -159,11 +143,9 @@
 ## v1.7.0
 
 - **Faster scans of `.mid` charts.** For each chart, the game builds every note as an object and
-  then keeps only which difficulties each instrument has, whether drums are pro, and whether
-  there are lyrics. FST now reads those straight from `notes.mid`. On a 31,000-chart library
-  (about 9,200 of them `.mid`), the scan loop went from 49 s to 21.5 s, and a full scan from
-  55 s to 27.5 s, with the same `songcache.bin` and `badsongs.txt`. `.chart` files, `.sng` and
-  the built-in songs are still read by the game.
+  then keeps only which difficulties each instrument has, whether drums are pro, and whether there
+  are lyrics. FST now reads those straight from `notes.mid`. The `songcache.bin` and `badsongs.txt`
+  are the same. `.chart` files, `.sng` and the built-in songs are still read by the game.
 - MIDI files that are unusual in any way (malformed events, odd layouts, lyrics that aren't
   clear-cut, or vocals that could trigger the game's "lyrics without matching vocal notes"
   warning) are still read by the game. On the test library that was about 3% of `.mid` charts.
@@ -199,28 +181,23 @@
 ## v1.5.0
 
 - **Faster rescans.** When a scan starts, FST lists the Songs folder once on several threads and
-  answers the game's per-song file checks, its folder walk and its folder listings from that.
-  An F9 rescan of an unchanged 31,000-chart library went from about 6.2 s to 3.9 s the first
-  time in a session (it checks its folder walk against the game's own once) and about 2.8 s
-  after that, with the same song cache. `FST_SNAPSHOT=0` turns this off.
-- **Folder listings reused.** The background reader already lists each song folder, so the scan
-  now uses that list instead of listing every folder a second time. The scan loop went from
-  about 45 s to 40–41 s on a 31,000-chart library, with the same song cache. The first 200
-  folders of each scan are checked against the game's own listing.
-- **Song list sent all at once.** When you join a server, FST now queues your whole song list in
-  one frame instead of 10 batches per frame, and the game's network code sends it as fast as the
-  server confirms it. For about 30,000 songs, the server had answered for every song after 0.5 s
-  on a private server (was 2.2 s) and 1.4 s on an official one (was 2.3 s).
-  `FST_SEND_CHUNKS=10` brings back the v1.4.0 behaviour.
+  answers the game's per-song file checks, its folder walk and its folder listings from that. The
+  song cache is the same. `FST_SNAPSHOT=0` turns this off.
+- **Folder listings reused.** The background reader already lists each song folder, so the scan now
+  uses that list instead of listing every folder a second time. The song cache is the same. The
+  first 200 folders of each scan are checked against the game's own listing.
+- **Song list sent all at once.** When you join a server, FST now queues your whole song list in one
+  frame instead of 10 batches per frame, and the game's network code sends it as fast as the server
+  confirms it. `FST_SEND_CHUNKS=10` brings back the v1.4.0 behaviour.
 - `FST.log` now records how long the server took to answer for the whole song list.
 
 ## v1.4.0
 
-- **Sending your song list online.** When you join a server, FST sends your song list in 10
-  batches of 50 per frame instead of one. The messages and their order are the same. Sending about
-  30,000 songs took 2.0 s instead of 20.4 s, and the server answered for every song either way.
-  This also applies to the upload after an F9 rescan in a lobby. `FST_SEND_CHUNKS` changes the
-  number of batches per frame (`1` is the game's own pace), and `0` turns it off.
+- **Sending your song list online.** When you join a server, FST sends your song list in 10 batches
+  of 50 per frame instead of one. The messages and their order are the same. With about 30,000
+  songs, the server answered for every song either way. This also applies to the upload after an F9
+  rescan in a lobby. `FST_SEND_CHUNKS` changes the number of batches per frame (`1` is the game's
+  own pace), and `0` turns it off.
 - The first line of `FST.log` no longer repeats "(FST)".
 
 ## v1.3.0
@@ -257,8 +234,7 @@
 
 First release, for Clone Hero v1.1.0.6161.
 
-- Song scans take less time: on a library of about 31,000 charts, 102 s without the mod and about
-  41 s with it. The song cache the game writes is the same, byte for byte.
+- Song scans take less time. The song cache the game writes is the same, byte for byte.
 - Pooled objects are created directly instead of through reflection, and empty pools skip their locks.
 - `song.ini` and chart files are read a little ahead of the scan on a background thread.
 - Chart MD5s are computed with Windows' built-in MD5.

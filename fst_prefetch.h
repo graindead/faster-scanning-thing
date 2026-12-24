@@ -564,7 +564,7 @@ static void keep_for_write() {
 
 static thread_local bool t_snapWanted = false;
 static thread_local bool t_inCacheLoad = false;
-// The snapshot (listing every song folder) takes about half a second on a big library,
+// The snapshot (listing every song folder) takes a moment on a big library,
 // so it is only taken once a load has asked about kSnapMinChecks files under the song
 // roots; a startup load that checks a handful of songs asks Windows directly.
 static constexpr int kSnapMinChecks = 500;

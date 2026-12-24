@@ -14,14 +14,13 @@ Clone Hero folder.
 
 What it changes:
 
-- Song scans take less time: a full scan was about 7× faster and a rescan about 3× faster on a
-  31,000-chart library (see [Speed](#speed); how much depends on your library, CPU and drive). The
-  song cache holds the same songs as without FST, minus the repeated names each rescan adds (see
+- Song scans take less time: with about 32,000 charts, a full scan takes 11.7 s and a rescan
+  2.5 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache holds the same songs as without FST, minus the repeated names each rescan adds (see
   [How it works](#how-it-works)).
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
 - When you join a server, your song list is sent to it all at once instead of over about 600
-  frames (on 6161 the server had answered for it in 0.5–1.4 s instead of about 20 s).
+  frames.
 - In online songs with 2 to 4 players, F8 keeps your highway in the middle at its single-player
   size, with the others smaller beside it (see [Highway layouts](#highway-layouts)).
 - While the game is in the background, it's capped at 60 fps.
@@ -34,47 +33,23 @@ Everything else in the game is left alone.
 
 ## Speed
 
-On Clone Hero v1.1.0.6169 (FST v2.0.0), a library of about 31,000 charts on an SSD, measured the
-same day:
+With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169. These are for the code
+here now, which is newer than the v2.1.0 download:
 
-| | Full scan | F9 rescan |
-|---|---|---|
-| Without FST | about 130 s (126 s scan) | 9.1 s |
-| FST v2.0.0 | 17 s | 2.9 s |
-| Speedup | about 7× | about 3× |
+| | Time |
+|---|---|
+| Full scan | 11.7 s |
+| F9 rescan | 2.5 s |
+| Loading the song cache when the game starts | 0.16 s |
 
-The song list upload hasn't been measured on 6169 yet (there's no 6169 server to test against).
-
-Earlier versions, on Clone Hero v1.1.0.6161, same library:
-
-| | Full scan | F9 rescan | Song list sent online |
-|---|---|---|---|
-| Without FST | 102–152 s | 6.2 s | about 20 s |
-| FST v1.0.0 | 41 s | | |
-| FST v1.4.0 | 51 s | | 2.2 s |
-| FST v1.5.0 | 45–47 s | 2.8–3.9 s | 0.5–1.4 s |
-| FST v1.7.0 | 25–27.5 s | | |
-| FST v1.7.4 | 25.3–26.5 s | | |
-| FST v1.7.5 | 16–17 s | 3.6 s | |
-| FST v1.7.6 | 16.9 s | 2.5 s | |
-| FST v1.9.0 | 12.7 s | 2.5 s | |
-
-- **Full scan:** no song cache, from starting the game until the cache is written.
+- **Full scan:** no song cache, from starting the game until the cache is written, with the song
+  files already in memory from an earlier scan. The first one after turning the PC on takes longer,
+  because every file has to come from the drive.
 - **F9 rescan:** with the song cache already there and nothing changed, from pressing F9 to the end
-  of the scan. 2.8 s is a later rescan in the same session, 3.9 s the first one. By v1.7.5 the
-  library also had about 780 folders the game doesn't keep in its cache (mostly duplicate charts),
-  which it reads again on every rescan.
-- **Song list sent online:** from the first batch until the server had answered for all of about
-  30,000 songs. 0.5 s on a private server, 1.4 s on an official one.
-- A blank means that version wasn't measured for it.
+  of the scan. The first one with a new FST version took 3.2 s.
+- **Loading the song cache:** part of every start of the game.
 
-Each row was measured when that version came out, so the rows come from different days: the
-unmodded game took anywhere from 102 to 136 s for the same full scan depending on what else the PC
-was doing, and the library grew a little over time. In every test the `songcache.bin` came out
-byte for byte the same as the unmodded game's. How much FST helps you depends on your library,
-your CPU and your drive (the reading-ahead part helps less on a slow hard drive), and the chart
-readers help in proportion to how many of your charts are `.mid` (about 9,200 here) or `.chart`
-(about 22,500).
+How long they take for you depends on your library, your CPU and your drive.
 
 ## Install
 
@@ -101,7 +76,7 @@ time going into overhead rather than the actual work: looking up types through r
 locking lists that are almost always empty, waiting on the disk, and a slow MD5. FST makes those
 steps cheaper. It doesn't change what the scan does or the order it does it in.
 
-How much each part saves is in [Speed](#speed); the details are under
+Scan times are in [Speed](#speed); the details are under
 [How it works](#how-it-works).
 
 ## F9 to rescan
@@ -198,8 +173,7 @@ frame. While that's happening the lobby runs at about 30 frames a second, so a l
 takes a while to send. FST queues all the batches in one frame instead, and the game's network
 code sends them as fast as the server confirms them. The messages and their order are the same.
 
-With about 30,000 songs, the server had answered for every song after 0.5–1.4 s instead of about
-20 s (see [Speed](#speed)). How long it takes depends mostly on your connection and the server. This also applies to the upload after an F9 rescan in a lobby.
+How long it takes depends mostly on your connection and the server. This also applies to the upload after an F9 rescan in a lobby.
 
 ## Frame cap in the background
 
@@ -289,7 +263,7 @@ if they ever differed, it would stop doing this for the rest of the session.
 one file at a time, that every cached song's `song.ini`, chart and folder are still there and
 unchanged (about 90,000 checks), and lists every cached song's folder. Then it walks the whole
 Songs folder to find song folders. When a scan starts, FST lists the Songs folder once, on several
-threads (about half a second for 33,000 folders), and answers all of those from that listing. It
+threads, and answers all of those from that listing. It
 checks the first 300 answers of each kind against Windows, compares the first folder walk of each
 session with the game's own walk in full, and switches any part off for the rest of the session
 if anything differs. `FST_SNAPSHOT=0` turns this off.
@@ -346,10 +320,10 @@ is built, so they can't get mixed up.
 
 ### Things that didn't work
 
-Splitting the scan across all CPU cores made it slower (139 seconds with 14 threads), because
+Splitting the scan across all CPU cores made it slower, because
 every one of those objects goes through a single lock in the game's memory allocator. Changing how
 often the game cleans up memory didn't help either: one setting made no difference and another
-made the scan three times slower.
+made the scan much slower.
 
 ## Is it safe?
 
