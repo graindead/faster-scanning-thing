@@ -16,7 +16,8 @@ What it changes:
 
 - Song scans take less time: a full scan was about 7× faster and a rescan about 3× faster on a
   31,000-chart library (see [Speed](#speed); how much depends on your library, CPU and drive). The
-  song cache the game writes is the same as without FST.
+  song cache holds the same songs as without FST, minus the repeated names each rescan adds (see
+  [How it works](#how-it-works)).
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
   (Truss, for one) can ask for one too.
 - When you join a server, your song list is sent to it all at once instead of over about 600
@@ -111,7 +112,7 @@ press it in song select, the list refreshes when the scan finishes.
 With a song cache already there, a rescan only reads songs that changed, but the game still checks
 every song and walks the whole Songs folder; FST speeds those parts up too (see [Speed](#speed)).
 The first rescan of each FST version is a little slower because FST compares its folder walk with
-the game's own once (the result is kept in `FST.midcheck`). Both give the same song cache.
+the game's own once (the result is kept in `FST.midcheck`). Both find the same songs.
 
 In an online lobby, F9 rescans and then sends your updated song list to the server the same way
 the game does when you join, so the shared song list updates without rejoining. If the rescan
@@ -240,6 +241,7 @@ starting the game:
 | `FST_SNAPSHOT` | on | `0` turns off the one-listing-per-scan shortcut (see How it works) |
 | `FST_MIDSCAN` | on | `0` turns off FST's own reading of `.mid` charts; `check` reads every chart both ways and compares (slower, for testing) |
 | `FST_CHARTSCAN` | on | the same for `.chart` charts |
+| `FST_NAMES` | on | `0` keeps the repeated names a rescan adds to the song cache, as the game does |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 | `FST_PLAYS` | on | `0` turns off the play history (see [Play history](#play-history)) |
 | `FST_LONGPATHS` | on | `0` turns off long path support (see [Long paths](#long-paths)) |
@@ -274,12 +276,12 @@ it's empty. When there is something to reuse, the game's own code handles it.
 of the scan, in the same order, and the game gets the same bytes from memory instead of waiting on
 the disk. They also compute each chart's MD5 and run FST's chart readers (below) on it, so the
 scan only has to pick up the answer, after checking the bytes are identical. Each file is handed
-over once. Anything that wasn't read ahead is read by the game as
+over once. If the scan gets ahead of them, they skip to where it is. Anything that wasn't read ahead is read by the game as
 usual, and `song.ini` is still decoded by the game's own code.
 
 **Folder listings.** For each song folder the scan asks Windows for the list of files in it.
-The background threads from the previous step have already listed that folder (it needs the list
-to know what to read), so FST hands the game the same list instead of asking Windows again. For
+FST has already listed that folder, in the listing described next or on the background threads from
+the previous step, so it hands the game the same list instead of asking Windows again. For
 the first 200 folders of each scan FST also lets the game list them itself and compares the two;
 if they ever differed, it would stop doing this for the rest of the session.
 
@@ -307,7 +309,7 @@ Songs the game lists under "lyrics that do not have matching vocal note events" 
 For each of the two kinds, the first 200 charts are read both ways and compared, and any
 difference switches FST's reading of that kind off until the game restarts. FST remembers in
 `FST.midcheck` how many have matched, so the check carries over between sessions and small F9
-rescans don't redo it; after that, one chart in 64 is still compared. A difference also resets
+rescans don't redo it; after that, one chart in 512 is still compared. A difference also resets
 the count, and a new FST version starts it over.
 
 **MD5.** Chart fingerprints are computed with Windows' built-in MD5, usually ahead of time on the
@@ -322,6 +324,14 @@ that's a length check and a byte comparison, so FST does that directly.
 **Saving the cache.** After the scan, the game checks the last-modified time of each song's
 `song.ini` and chart, about 60,000 checks one after another. FST runs those checks on a few
 threads just before that step and hands the results over as the game asks for them.
+
+**Repeated names.** The song cache starts with tables of every song name, artist, album and so on.
+Loading the cache fills those tables but not the lookup the game uses to avoid adding a name twice,
+so every rescan adds second copies for the songs it reads again, and they stay in the cache for
+good. A cache that had been through about 300 rescans held 1.19 million names, 59,000 of them
+different, and all of them were loaded at every start and every rescan. Just before the cache is
+written, FST keeps the first copy of each and points the songs at it, after checking that every
+song's names are where the tables say. `FST_NAMES=0` turns this off.
 
 **F9.** FST checks for F9 from the game's menu code once per frame. When it's pressed, it runs
 the same three steps as the Settings menu's Yes button: start the scan, show the scanning screen,
@@ -392,10 +402,11 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does. Five large parts
+  bytes it expects to find there, and a comment on what the original code does. Six parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
-  song-list upload), `fst_native.h` (native MD5 and the native chart step), `fst_highways.h`
+  song-list upload), `fst_native.h` (native MD5 and the native chart step), `fst_names.h`
+  (repeated names in the song cache), `fst_highways.h`
   (highway layouts for online songs, F8) and `fst_plays.h` (the play history)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal

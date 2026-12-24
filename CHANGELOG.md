@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Smaller song cache after many rescans.** Every rescan makes the game add second copies of song,
+  artist, album and other names to its song cache, and it never removes them. FST now drops the
+  copies before the cache is saved. One cache that had been through about 300 rescans went from
+  43.6 MB to 13.5 MB on the first rescan; loading it when the game starts went from 0.77 s to
+  0.16 s, and an F9 rescan from 3.7 s to 2.5 s with the changes below (32,000 charts).
+  `FST_NAMES=0` turns it off.
+- **Reading ahead keeps up on slow reads.** When the scan got ahead of the threads that read song
+  files for it, they went on reading folders it had already passed. They now skip ahead, there are
+  up to 16 of them instead of 8, and they no longer list each folder a second time.
+- The listing of the Songs folder is quicker to take and to look things up in, and a full scan
+  compares one chart in 512 with the game's own reader instead of one in 64. With the song files
+  already in memory, a full scan went from 13.1 s to 11.7 s from starting the game.
+- Fixed: `song.ini` files the game writes late in a rescan could be saved in the song cache with
+  their old time, so the next scan read those songs again.
+- Tested against v2.1.0 on a 32,000-chart library: the same songs in the same order with the same
+  details, and an identical `songcache.bin` for full scans.
+
 ## v2.1.0
 
 - **Highway layouts for online songs (F8).** With 2 to 4 players the game squeezes the highways

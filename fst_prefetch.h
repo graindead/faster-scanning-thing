@@ -57,19 +57,32 @@ struct PfFile {
     uint8_t md5[16];
     midscan::Result scan;
 };
+// One song folder of the read-ahead. Everything here is guarded by Prefetch::mu, except that the
+// worker reading the folder uses `names` on its own.
+struct PfSlot {
+    enum State : uint8_t { kWaiting, kReading, kDone, kPassed } state = kWaiting;
+    bool listed = false;                          // `names` was filled from the snapshot
+    std::vector<std::u16string> names;            // listed: the files to read; else (once done) all files, in the OS's order
+    std::vector<std::pair<std::u16string, std::unique_ptr<PfFile>>> files;  // lower-case name -> what was read
+};
 struct Prefetch {
     std::vector<std::u16string> folders;
+    std::unordered_map<std::u16string, int> index;  // dir_key of a folder -> its place in folders (fixed once the workers start)
+    std::vector<PfSlot> slots;
     std::mutex mu;
-    std::condition_variable cv;
-    std::unordered_map<std::u16string, std::unique_ptr<PfFile>> files;
-    struct Listing { int idx; std::vector<std::u16string> names; };
-    std::unordered_map<std::u16string, Listing> listings;  // folder -> its files, in the OS's order
+    std::condition_variable cv;      // workers: there may be a folder to read
+    std::condition_variable cvDone;  // the scan: the folder it is waiting for has been read
+    std::vector<std::vector<uint8_t>> spare;  // used chart buffers, for the workers to fill again
     size_t bytes = 0;
     int consumer = -1;   // highest folder index the game has asked about
-    int takes = 0;
+    int next = 0;        // next folder index to read
+    int swept = 0;       // folders before this one have been cleared
+    int wokenAt = -1;    // consumer when the workers were last woken
+    int idle = 0;        // workers waiting on cv
+    int wanted = -1;     // folder the scan is waiting for
     bool stop = false;
-    std::atomic<int> next{0};          // next folder index a worker takes
     std::vector<std::thread> ths;
+    uint64_t waits = 0;
     std::atomic<uint64_t> textHits{0}, bytesHits{0}, md5Hits{0}, misses{0}, listServed{0}, listMiss{0};
 };
 static std::atomic<Prefetch*> g_pf{nullptr};
@@ -81,13 +94,26 @@ static uint64_t g_existsHits = 0, g_existsAsked = 0;  // its exists checks (hk_M
 static thread_local std::unique_ptr<PfFile> t_lastChart;  // chart last served to ReadAllBytes (for the MD5 compare)
 // Several workers read ahead of the scan (each takes the next folder), so the scan
 // thread finds song.ini, the chart, its MD5 and the chart reader's answer ready.
-static constexpr int kAheadFolders = 384;
+static constexpr int kAheadFolders = 768;
+static constexpr int kWakeEvery = 16;  // folders the scan moves on before idle workers are woken
 static constexpr size_t kMaxBytes = 512u << 20;
 
+// Lower-case path with backslashes, for lookups. Plain ASCII (nearly every path) is done here;
+// Windows only lower-cases the rest.
+static void pf_key_into(std::u16string& k, const char16_t* s, size_t n) {
+    k.resize(n);
+    char16_t seen = 0;
+    for (size_t i = 0; i < n; i++) {
+        char16_t c = s[i];
+        seen |= c;
+        k[i] = c == u'/' ? u'\\' : c >= u'A' && c <= u'Z' ? (char16_t)(c + 32) : c;
+    }
+    if (seen >= 128) CharLowerBuffW((LPWSTR)k.data(), (DWORD)n);
+}
+
 static std::u16string pf_key(const char16_t* s, size_t n) {
-    std::u16string k(s, n);
-    for (auto& c : k) if (c == u'/') c = u'\\';
-    if (!k.empty()) CharLowerBuffW((LPWSTR)k.data(), (DWORD)k.size());
+    std::u16string k;
+    pf_key_into(k, s, n);
     return k;
 }
 
@@ -118,78 +144,145 @@ static bool ends_with_i(const std::u16string& s, const char16_t* suf) {
     return s.size() >= n && pf_key(s.data() + s.size() - n, n) == suf;
 }
 
+static bool pf_wanted_name(const std::u16string& key) { return key == u"song.ini" || key == u"notes.mid" || key == u"notes.chart"; }
+
+// Reads one file of folder i (and, for a chart, hashes it and runs the chart reader).
+static std::unique_ptr<PfFile> pf_read(const std::u16string& folder, const std::u16string& name, const std::u16string& key, int i, std::vector<uint8_t>&& buf) {
+    auto f = std::make_unique<PfFile>();
+    f->idx = i;
+    f->mid = key == u"notes.mid";
+    f->chart = f->mid || key == u"notes.chart";
+    if (f->chart) f->data = std::move(buf);
+    if (!read_whole(folder + u"\\" + name, f->data)) return nullptr;
+    if (f->chart) {
+        if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, f->data.data(), (ULONG)f->data.size(), f->md5, 16) != 0) return nullptr;
+        f->scan = f->mid ? midscan::scan(f->data.data(), f->data.size()) : chartscan::scan(f->data.data(), f->data.size());
+        f->scanned = true;
+    }
+    return f;
+}
+
+// Lists a folder the snapshot doesn't have. False if the listing was cut short.
+static bool pf_list(const std::u16string& folder, std::vector<std::u16string>& names) {
+    std::u16string pattern = folder + u"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.emplace_back((const char16_t*)fd.cFileName);
+    } while (FindNextFileW(fh, &fd));
+    bool all = GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(fh);
+    return all;
+}
+
 static void pf_worker(Prefetch* p) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // the scan itself comes first on a busy PC
     for (;;) {
-        int i = p->next.fetch_add(1);
-        if (i >= (int)p->folders.size()) return;
+        int i;
+        std::vector<uint8_t> buf;
         {
             std::unique_lock<std::mutex> lk(p->mu);
-            p->cv.wait(lk, [&] { return p->stop || (i <= p->consumer + kAheadFolders && p->bytes < kMaxBytes); });
-            if (p->stop) return;
+            for (;;) {
+                if (p->stop) return;
+                if (p->next <= p->consumer) p->next = p->consumer + 1;  // the scan got ahead: don't read what it has passed
+                if (p->next >= (int)p->slots.size()) return;
+                if (p->next <= p->consumer + kAheadFolders && p->bytes < kMaxBytes) break;
+                p->idle++;
+                p->cv.wait(lk);
+                p->idle--;
+            }
+            i = p->next++;
+            p->slots[i].state = PfSlot::kReading;
+            if (!p->spare.empty()) { buf = std::move(p->spare.back()); p->spare.pop_back(); }
         }
         const std::u16string& folder = p->folders[i];
-        if (ends_with_i(folder, u".sng") || ends_with_i(folder, u".srb")) continue;
-        std::u16string pattern = folder + u"\\*";
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (fh == INVALID_HANDLE_VALUE) continue;
-        Prefetch::Listing listing{i, {}};
-        bool listed = true;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            listing.names.emplace_back((const char16_t*)fd.cFileName);
-            std::u16string name = pf_key((const char16_t*)fd.cFileName, std::char_traits<wchar_t>::length(fd.cFileName));
-            bool chart = name == u"notes.mid" || name == u"notes.chart";
-            if (!chart && name != u"song.ini") continue;
-            std::u16string path = folder + u"\\" + (const char16_t*)fd.cFileName;
-            auto f = std::make_unique<PfFile>();
-            f->idx = i; f->chart = chart; f->mid = name == u"notes.mid";
-            if (!read_whole(path, f->data)) continue;
-            if (chart && BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, f->data.data(), (ULONG)f->data.size(), f->md5, 16) != 0) continue;
-            if (chart) {
-                f->scan = f->mid ? midscan::scan(f->data.data(), f->data.size()) : chartscan::scan(f->data.data(), f->data.size());
-                f->scanned = true;
+        PfSlot& slot = p->slots[i];
+        std::vector<std::u16string> listing;
+        std::vector<std::pair<std::u16string, std::unique_ptr<PfFile>>> files;
+        bool listed = slot.listed;
+        size_t bytes = 0;
+        if (listed || (!ends_with_i(folder, u".sng") && !ends_with_i(folder, u".srb"))) {
+            bool whole = listed || pf_list(folder, listing);
+            for (const std::u16string& name : listed ? slot.names : listing) {
+                std::u16string key = pf_key(name.data(), name.size());
+                if (!pf_wanted_name(key)) continue;
+                if (auto f = pf_read(folder, name, key, i, std::move(buf))) {
+                    bytes += f->data.size();
+                    files.emplace_back(std::move(key), std::move(f));
+                }
             }
-            std::u16string key = pf_key(path.data(), path.size());
-            std::lock_guard<std::mutex> lk(p->mu);
-            p->bytes += f->data.size();
-            auto old = p->files.find(key);
-            if (old != p->files.end()) { p->bytes -= old->second->data.size(); }
-            p->files[key] = std::move(f);
-        } while (FindNextFileW(fh, &fd));
-        if (GetLastError() != ERROR_NO_MORE_FILES) listed = false;  // listing cut short: let the game list it
-        FindClose(fh);
-        if (listed) {
-            std::lock_guard<std::mutex> lk(p->mu);
-            p->listings[pf_key(folder.data(), folder.size())] = std::move(listing);
+            if (!whole) listing.clear();  // listing cut short: let the game list it
         }
+        bool wake;
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            if (!listed) slot.names = std::move(listing);
+            if (i >= p->consumer - 2) { slot.files = std::move(files); p->bytes += bytes; slot.state = PfSlot::kDone; }
+            else slot.state = PfSlot::kPassed;
+            wake = p->wanted == i;
+        }
+        if (wake) p->cvDone.notify_one();
     }
 }
 
-// Hand out a prefetched file once (removes it).
+// The scan has reached folder i. Clears folders it has passed and wakes idle workers now and then. Call with p->mu held.
+static bool pf_reached(Prefetch* p, int i) {
+    if (i > p->consumer) p->consumer = i;
+    bool wasFull = p->bytes >= kMaxBytes;
+    for (; p->swept < p->consumer - 2; p->swept++) {
+        PfSlot& s = p->slots[p->swept];
+        for (auto& f : s.files) p->bytes -= f.second->data.size();
+        s.files.clear();
+        if (s.state == PfSlot::kDone) s.state = PfSlot::kPassed;
+    }
+    if (!p->idle || (p->consumer - p->wokenAt < kWakeEvery && !wasFull)) return false;
+    p->wokenAt = p->consumer;
+    return true;
+}
+
+// Hand out a prefetched file once (removes it). Only the scan's thread calls this.
 static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
     if (!path || path->length <= 0) return nullptr;
-    std::u16string key = pf_key(path->chars, (size_t)path->length);
+    static thread_local std::u16string key, dir;
+    pf_key_into(key, path->chars, (size_t)path->length);
+    size_t slash = key.rfind(u'\\');
+    if (slash == std::u16string::npos) { p->misses++; return nullptr; }
+    dir.assign(key, 0, slash);
+    auto it = p->index.find(dir);
+    if (it == p->index.end()) { p->misses++; return nullptr; }
     std::unique_ptr<PfFile> f;
+    bool wake;
     {
-        std::lock_guard<std::mutex> lk(p->mu);
-        auto it = p->files.find(key);
-        if (it == p->files.end()) { p->misses++; return nullptr; }
-        f = std::move(it->second);
-        p->files.erase(it);
-        p->bytes -= f->data.size();
-        if (f->idx > p->consumer) p->consumer = f->idx;
-        if (++p->takes % 64 == 0) {  // drop what the scan has passed (folders it never asked for)
-            for (auto it = p->listings.begin(); it != p->listings.end();)
-                it = it->second.idx < p->consumer - 2 ? p->listings.erase(it) : std::next(it);
-            for (auto it = p->files.begin(); it != p->files.end();) {
-                if (it->second->idx < p->consumer - 2) { p->bytes -= it->second->data.size(); it = p->files.erase(it); }
-                else ++it;
-            }
+        std::unique_lock<std::mutex> lk(p->mu);
+        PfSlot& slot = p->slots[it->second];
+        wake = pf_reached(p, it->second);
+        if (slot.state == PfSlot::kReading) {  // a worker is on it: waiting is quicker than reading it a second time
+            p->waits++;
+            p->wanted = it->second;
+            p->cvDone.wait_for(lk, std::chrono::seconds(10), [&] { return slot.state != PfSlot::kReading; });
+            p->wanted = -1;
         }
+        if (slot.state == PfSlot::kDone)
+            for (auto& e : slot.files)
+                if (e.second && key.size() - slash - 1 == e.first.size() && key.compare(slash + 1, e.first.size(), e.first) == 0) {
+                    f = std::move(e.second);
+                    p->bytes -= f->data.size();
+                    e = std::move(slot.files.back());
+                    slot.files.pop_back();
+                    break;
+                }
     }
-    p->cv.notify_all();
+    if (wake) p->cv.notify_all();
+    if (!f) p->misses++;
     return f;
+}
+
+// A chart the scan is done with: its buffer goes back to the workers.
+static void pf_recycle(Prefetch* p, std::unique_ptr<PfFile> f) {
+    if (!f || f->data.capacity() > (4u << 20)) return;
+    std::lock_guard<std::mutex> lk(p->mu);
+    if (p->spare.size() < 64) p->spare.push_back(std::move(f->data));
 }
 
 // Folders already in the library (loaded from songcache.bin): the scan loop skips those it
@@ -216,6 +309,8 @@ static int library_folders(std::vector<std::u16string>& out) {
     }
 }
 
+static void pf_fill_slots(Prefetch* p);
+
 static void pf_start(Il2CppObject* scanner) {
     auto* set = at<Il2CppObject*>(scanner, kScannerPathSet);
     if (!set) return;
@@ -231,19 +326,21 @@ static void pf_start(Il2CppObject* scanner) {
     if ((int32_t)p->folders.size() != count) { logf("prefetch: walked %zu of %d paths; off", p->folders.size(), count); delete p; return; }
     size_t all = p->folders.size();
     std::vector<std::u16string> lib;
+    g_unchangedFolders.clear();
     if (library_folders(lib) && !lib.empty()) {
-        std::unordered_set<std::u16string> cached;
-        cached.reserve(lib.size() * 2);
-        for (auto& f : lib) cached.insert(pf_key(f.data(), f.size()));
-        g_unchangedFolders.clear();
+        g_unchangedFolders.reserve(lib.size());
         for (auto& f : lib) g_unchangedFolders.insert(dir_key(f.data(), f.size()));
         std::vector<std::u16string> rest;
-        for (auto& f : p->folders) if (!cached.count(pf_key(f.data(), f.size()))) rest.push_back(std::move(f));
+        for (auto& f : p->folders) if (!g_unchangedFolders.count(dir_key(f.data(), f.size()))) rest.push_back(std::move(f));
         p->folders = std::move(rest);
     }
+    pf_fill_slots(p);
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
-    unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
+    // Files Windows hasn't cached are mostly waiting, so more threads help, but past one per core they
+    // gain about 10% and make other programs lag (every open also goes through the virus scanner).
+    unsigned n = std::max(4u, std::min(16u, std::thread::hardware_concurrency()));
+    n = std::min(n, (unsigned)(p->folders.size() / 8 + 2));
     for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
     g_pf = p;
     logf("prefetch: started for %zu folders on %u threads (%zu already in the song cache)", p->folders.size(), n, all - p->folders.size());
@@ -256,9 +353,9 @@ static void pf_stop() {
     p->cv.notify_all();
     for (auto& t : p->ths) t.join();
     t_lastChart.reset();
-    logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu; folder listings served %llu, listed by the game %llu",
+    logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu, waited for %llu; folder listings served %llu, listed by the game %llu",
          (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
-         (unsigned long long)p->misses, (unsigned long long)p->listServed, (unsigned long long)p->listMiss);
+         (unsigned long long)p->misses, (unsigned long long)p->waits, (unsigned long long)p->listServed, (unsigned long long)p->listMiss);
     delete p;
 }
 
@@ -302,7 +399,7 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
     if (!a) return orig_ReadAllBytes(path, mi);
     std::copy(f->data.begin(), f->data.end(), (uint8_t*)a + kArrayData);  // the array was made this size
     p->bytesHits++;
-    if (f->chart) t_lastChart = std::move(f);
+    if (f->chart) { std::swap(t_lastChart, f); pf_recycle(p, std::move(f)); }
     return a;
 }
 
@@ -330,12 +427,55 @@ using EnumFiles3Fn = Il2CppObject* (*)(Il2CppString*, Il2CppString*, Il2CppObjec
 static CacheLoadFn orig_CacheLoad;
 static EnumFiles3Fn orig_EnumerateFiles3;
 
-struct SnapEnt { std::u16string name; WIN32_FILE_ATTRIBUTE_DATA data; };
-struct SnapDir { std::vector<SnapEnt> ents; bool ok = false; };
+struct SnapEnt {
+    std::u16string name, lower;  // lower: the lower-case name, empty if that is the same as name
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    bool is_dir() const { return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0; }
+    const std::u16string& key() const { return lower.empty() ? name : lower; }
+};
+struct SnapDir {
+    std::vector<SnapEnt> ents;       // in the OS's order
+    std::vector<uint32_t> byKey;     // big folders only: ents ordered by key
+    bool ok = false;
+    static constexpr size_t kIndexFrom = 32;
+    void index() {
+        if (ents.size() < kIndexFrom) return;
+        byKey.resize(ents.size());
+        for (size_t i = 0; i < ents.size(); i++) byKey[i] = (uint32_t)i;
+        std::stable_sort(byKey.begin(), byKey.end(), [&](uint32_t a, uint32_t b) { return ents[a].key() < ents[b].key(); });
+    }
+    const SnapEnt* find(std::u16string_view k) const {
+        if (byKey.empty()) {
+            for (const SnapEnt& e : ents) if (e.key() == k) return &e;
+            return nullptr;
+        }
+        auto it = std::lower_bound(byKey.begin(), byKey.end(), k, [&](uint32_t a, std::u16string_view v) { return std::u16string_view(ents[a].key()) < v; });
+        return it != byKey.end() && ents[*it].key() == k ? &ents[*it] : nullptr;
+    }
+};
+// The listed folders. Files are found through their folder, and the last folder is remembered:
+// the game asks about a song's folder, song.ini and chart one after another. One thread at a time.
+struct SnapTree {
+    std::unordered_map<std::u16string, SnapDir> dirs;  // dir_key of the folder path
+    std::u16string lastKey;
+    const SnapDir* last = nullptr;
+    const SnapDir* dir(std::u16string_view k) {
+        if (last && lastKey == k) return last;
+        lastKey.assign(k);
+        auto it = dirs.find(lastKey);
+        last = it == dirs.end() ? nullptr : &it->second;
+        return last;
+    }
+    const SnapEnt* entry(std::u16string_view k) {  // a file or folder, as its parent folder lists it
+        size_t slash = k.rfind(u'\\');
+        if (slash == std::u16string_view::npos) return nullptr;
+        const SnapDir* d = dir(k.substr(0, slash));
+        return d ? d->find(k.substr(slash + 1)) : nullptr;
+    }
+};
 struct Snapshot {
-    std::unordered_map<std::u16string, SnapDir> dirs;                       // pf_key of the folder path
-    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> files;    // pf_key of the file path (files only)
-    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> subdirs;  // folders, as their parent lists them
+    SnapTree tree;
+    size_t nfiles = 0;
     bool complete = true;
     std::vector<std::pair<std::u16string, DWORD>> failed;  // first few folders that couldn't be listed
     DWORD thread = 0;
@@ -366,7 +506,7 @@ static void snap_free() { delete g_snap.exchange(nullptr); }
 // from the start of the scan are also the safe choice for a file another program changes
 // during the scan: the next scan sees the newer time and reads that song again.
 struct WriteHint {
-    std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> files;  // dir_key of the file path
+    SnapTree tree;                                                         // the snapshot's listings
     std::unordered_set<std::u16string> unchanged;                          // dir_key of folders taken from the cache
     std::unordered_set<std::u16string> written;                            // dir_key of folders WriteIni wrote to
     bool allButWritten = false;                                            // qualify every folder not in `written`
@@ -403,7 +543,8 @@ static void keep_for_write() {
     bool allButWritten = orig_WriteIni != nullptr;
     if (g_writeHintOff || g_snapAttrOff || !sn || sn->thread != GetCurrentThreadId() || !sn->complete || (!allButWritten && unchanged.empty())) return;
     auto* h = new WriteHint();
-    h->files = std::move(sn->files);
+    h->tree = std::move(sn->tree);
+    h->tree.last = sn->tree.last = nullptr;
     h->unchanged = std::move(unchanged);
     h->allButWritten = allButWritten;
     {
@@ -434,88 +575,128 @@ static Snapshot* my_snap() {
     return sn;
 }
 
-static std::u16string dir_key(const char16_t* s, size_t n) {
+static void dir_key_into(std::u16string& k, const char16_t* s, size_t n) {
     while (n > 3 && (s[n - 1] == u'\\' || s[n - 1] == u'/')) n--;
-    return pf_key(s, n);
+    pf_key_into(k, s, n);
+}
+
+static std::u16string dir_key(const char16_t* s, size_t n) {
+    std::u16string k;
+    dir_key_into(k, s, n);
+    return k;
+}
+
+// Where each read-ahead folder is and, from the snapshot, which of its files to read.
+static void pf_fill_slots(Prefetch* p) {
+    p->slots = std::vector<PfSlot>(p->folders.size());
+    p->index.reserve(p->folders.size());
+    Snapshot* sn = g_snap.load(std::memory_order_acquire);
+    if (sn && sn->thread != GetCurrentThreadId()) sn = nullptr;
+    std::u16string key;
+    for (size_t i = 0; i < p->folders.size(); i++) {
+        dir_key_into(key, p->folders[i].data(), p->folders[i].size());
+        const SnapDir* d = sn ? sn->tree.dir(key) : nullptr;
+        if (d && d->ok) {
+            p->slots[i].listed = true;
+            for (const SnapEnt& e : d->ents) if (!e.is_dir() && pf_wanted_name(e.key())) p->slots[i].names.push_back(e.name);
+        }
+        p->index.emplace(key, (int)i);
+    }
+}
+
+// Lists one folder; its subfolders are added to `subs`. Returns the error if it couldn't be listed whole.
+static DWORD snap_list(const std::u16string& dir, SnapDir& sd, std::vector<std::u16string>& subs) {
+    // \\?\ form, so folders past MAX_PATH can be listed too (the game's own code handles those)
+    std::u16string pattern = dir + u"\\*";
+    for (auto& c : pattern) if (c == u'/') c = u'\\';
+    if (pattern.size() > 2 && pattern[1] == u':') pattern.insert(0, u"\\\\?\\");
+    else if (pattern.compare(0, 2, u"\\\\") == 0 && pattern.compare(0, 4, u"\\\\?\\") != 0) pattern.replace(0, 2, u"\\\\?\\UNC\\");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    do {
+        const char16_t* nm = (const char16_t*)fd.cFileName;
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (isDir && nm[0] == u'.' && (nm[1] == 0 || (nm[1] == u'.' && nm[2] == 0))) continue;
+        SnapEnt& e = sd.ents.emplace_back();
+        e.name = nm;
+        pf_key_into(e.lower, e.name.data(), e.name.size());
+        if (e.lower == e.name) e.lower.clear();
+        e.data.dwFileAttributes = fd.dwFileAttributes;
+        e.data.ftCreationTime = fd.ftCreationTime;
+        e.data.ftLastAccessTime = fd.ftLastAccessTime;
+        e.data.ftLastWriteTime = fd.ftLastWriteTime;
+        e.data.nFileSizeHigh = fd.nFileSizeHigh;
+        e.data.nFileSizeLow = fd.nFileSizeLow;
+        if (isDir) subs.push_back(dir + u"\\" + e.name);
+    } while (FindNextFileW(h, &fd));
+    DWORD err = GetLastError();
+    FindClose(h);
+    sd.ok = err == ERROR_NO_MORE_FILES;
+    sd.index();
+    return sd.ok ? 0 : err;
 }
 
 static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
     auto* sn = new Snapshot();
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::u16string> q;
-    int busy = 0;
-    size_t ndirs = 0;
-    bool abort = false;
+    std::vector<std::u16string> q;     // folders any thread may take
+    std::atomic<unsigned> waiting{0};  // threads with nothing to do (changed with mu held)
+    std::atomic<size_t> ndirs{0};
+    std::atomic<bool> abort{false};
+    bool done = false;
     for (const auto& r : roots) {
         size_t n = r.size();
         while (n > 3 && (r[n - 1] == u'\\' || r[n - 1] == u'/')) n--;
         q.emplace_back(r.substr(0, n));
     }
-    auto worker = [&] {
-        for (;;) {
-            std::u16string dir;
-            {
+    const unsigned n = std::max(2u, std::min(12u, std::thread::hardware_concurrency()));
+    std::vector<std::vector<std::pair<std::u16string, SnapDir>>> found(n);
+    // Each thread works through the folders it finds itself and only shares when another has run dry.
+    auto worker = [&](unsigned me) {
+        std::vector<std::u16string> mine;
+        size_t files = 0;
+        while (!abort) {
+            if (mine.empty()) {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return abort || !q.empty() || busy == 0; });
-                if (abort || q.empty()) return;
-                dir = std::move(q.front());
-                q.pop_front();
-                busy++;
+                if (++waiting == n && q.empty()) { done = true; cv.notify_all(); }
+                cv.wait(lk, [&] { return done || abort || !q.empty(); });
+                if (q.empty() || abort) break;
+                waiting--;
+                size_t take = std::max<size_t>(1, q.size() / n);
+                for (; take; take--) { mine.push_back(std::move(q.back())); q.pop_back(); }
             }
+            std::u16string dir = std::move(mine.back());
+            mine.pop_back();
             SnapDir sd;
-            std::vector<std::u16string> subs;
-            // \\?\ form, so folders past MAX_PATH can be listed too (the game's own code handles those)
-            std::u16string pattern = dir + u"\\*";
-            for (auto& c : pattern) if (c == u'/') c = u'\\';
-            if (pattern.size() > 2 && pattern[1] == u':') pattern.insert(0, u"\\\\?\\");
-            else if (pattern.compare(0, 2, u"\\\\") == 0 && pattern.compare(0, 4, u"\\\\?\\") != 0) pattern.replace(0, 2, u"\\\\?\\UNC\\");
-            WIN32_FIND_DATAW fd;
-            HANDLE h = FindFirstFileExW((LPCWSTR)pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-            DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-            if (h != INVALID_HANDLE_VALUE) {
-                do {
-                    const char16_t* nm = (const char16_t*)fd.cFileName;
-                    bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    if (isDir && nm[0] == u'.' && (nm[1] == 0 || (nm[1] == u'.' && nm[2] == 0))) continue;
-                    SnapEnt e;
-                    e.name = nm;
-                    e.data.dwFileAttributes = fd.dwFileAttributes;
-                    e.data.ftCreationTime = fd.ftCreationTime;
-                    e.data.ftLastAccessTime = fd.ftLastAccessTime;
-                    e.data.ftLastWriteTime = fd.ftLastWriteTime;
-                    e.data.nFileSizeHigh = fd.nFileSizeHigh;
-                    e.data.nFileSizeLow = fd.nFileSizeLow;
-                    if (isDir) subs.push_back(dir + u"\\" + e.name);
-                    sd.ents.push_back(std::move(e));
-                } while (FindNextFileW(h, &fd));
-                err = GetLastError();
-                sd.ok = err == ERROR_NO_MORE_FILES;
-                FindClose(h);
-            }
-            {
+            DWORD err = snap_list(dir, sd, mine);
+            if (err) {
                 std::lock_guard<std::mutex> lk(mu);
-                if (!sd.ok) { sn->complete = false; if (sn->failed.size() < 5) sn->failed.emplace_back(dir, err); }
-                for (auto& sub : subs) q.push_back(std::move(sub));
-                if (++ndirs > 2000000) abort = true;  // a link loop, most likely
-                sn->dirs.emplace(dir_key(dir.data(), dir.size()), std::move(sd));
-                busy--;
+                sn->complete = false;
+                if (sn->failed.size() < 5) sn->failed.emplace_back(dir, err);
             }
-            cv.notify_all();
+            for (const SnapEnt& e : sd.ents) files += !e.is_dir();
+            found[me].emplace_back(dir_key(dir.data(), dir.size()), std::move(sd));
+            if (++ndirs > 2000000) { std::lock_guard<std::mutex> lk(mu); abort = true; cv.notify_all(); }  // a link loop, most likely
+            if (waiting && mine.size() > 1) {
+                std::lock_guard<std::mutex> lk(mu);
+                size_t give = mine.size() / 2;  // the oldest ones: usually the biggest branches
+                q.insert(q.end(), std::make_move_iterator(mine.begin()), std::make_move_iterator(mine.begin() + give));
+                mine.erase(mine.begin(), mine.begin() + give);
+                cv.notify_all();
+            }
         }
+        std::lock_guard<std::mutex> lk(mu);
+        sn->nfiles += files;
     };
-    unsigned n = std::max(2u, std::min(12u, std::thread::hardware_concurrency()));
     std::vector<std::thread> ths;
-    for (unsigned i = 0; i < n; i++) ths.emplace_back(worker);
+    for (unsigned i = 0; i < n; i++) ths.emplace_back(worker, i);
     for (auto& t : ths) t.join();
     if (abort) { delete sn; return nullptr; }
-    size_t nfiles = 0;
-    for (auto& kv : sn->dirs) nfiles += kv.second.ents.size();
-    sn->files.reserve(nfiles);
-    for (auto& kv : sn->dirs)
-        for (auto& e : kv.second.ents)
-            (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? sn->subdirs : sn->files)
-                .emplace(kv.first + u"\\" + pf_key(e.name.data(), e.name.size()), e.data);
+    sn->tree.dirs.reserve(ndirs);
+    for (auto& v : found)
+        for (auto& d : v) sn->tree.dirs.emplace(std::move(d.first), std::move(d.second));
     return sn;
 }
 
@@ -551,7 +732,7 @@ static Snapshot* build_snapshot() {
     if (!sn) { logf("songs snapshot: too many folders (a link loop?); not used"); return nullptr; }
     sn->thread = GetCurrentThreadId();
     sn->created = sn->lastUse = GetTickCount64();
-    logf("songs snapshot: %zu folders, %zu files in %.2f s%s", sn->dirs.size(), sn->files.size(),
+    logf("songs snapshot: %zu folders, %zu files in %.2f s%s", sn->tree.dirs.size(), sn->nfiles,
          (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, sn->complete ? "" : " (some folders couldn't be listed)");
     for (auto& fl : sn->failed) {
         std::string u8;
@@ -598,26 +779,26 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
     if (t_snapWanted && !g_snap.load(std::memory_order_acquire) && ++t_preSnapChecks <= kSnapMinChecks) return false;
     Snapshot* sn = my_snap();
     if (!sn) return false;
-    std::u16string key = dir_key(path->chars, (size_t)path->length);
-    auto it = sn->files.find(key);
-    if (it == sn->files.end()) {
+    static thread_local std::u16string key;
+    dir_key_into(key, path->chars, (size_t)path->length);
+    const SnapEnt* ent = sn->tree.entry(key);
+    if (!ent) return false;
+    if (ent->is_dir()) {
         // Folders: only while the cache is loading, which only asks whether each song folder
         // exists (a folder's times as listed by its parent can lag behind, so they aren't trusted).
         if (!t_inCacheLoad || g_snapDirOff) return false;
-        auto d = sn->subdirs.find(key);
-        if (d == sn->subdirs.end()) return false;
         if (g_snapDirChecked.load() < kSnapAttrChecks) {
             g_snapDirChecked++;
             WIN32_FILE_ATTRIBUTE_DATA real;
             std::u16string p = os_path(std::u16string(path->chars, (size_t)path->length));
-            if (!GetFileAttributesExW((LPCWSTR)p.c_str(), GetFileExInfoStandard, &real) || real.dwFileAttributes != d->second.dwFileAttributes) {
+            if (!GetFileAttributesExW((LPCWSTR)p.c_str(), GetFileExInfoStandard, &real) || real.dwFileAttributes != ent->data.dwFileAttributes) {
                 g_snapDirOff = true;
                 logf("snapshot folder-check self-check FAILED; the game checks folders itself from now on");
                 return false;
             }
             if (g_snapDirChecked.load() == kSnapAttrChecks) logf("snapshot folder-check self-check passed (%d folders)", kSnapAttrChecks);
         }
-        *data = d->second;
+        *data = ent->data;
         g_snapAttrHits++;
         return true;
     }
@@ -625,7 +806,7 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
         g_snapAttrChecked++;
         std::u16string p = os_path(std::u16string(path->chars, (size_t)path->length));
         WIN32_FILE_ATTRIBUTE_DATA real;
-        const WIN32_FILE_ATTRIBUTE_DATA& m = it->second;
+        const WIN32_FILE_ATTRIBUTE_DATA& m = ent->data;
         bool same = GetFileAttributesExW((LPCWSTR)p.c_str(), GetFileExInfoStandard, &real) &&
                     real.dwFileAttributes == m.dwFileAttributes && real.nFileSizeHigh == m.nFileSizeHigh &&
                     real.nFileSizeLow == m.nFileSizeLow &&
@@ -638,7 +819,7 @@ static bool snap_answer_attr(Il2CppString* path, WIN32_FILE_ATTRIBUTE_DATA* data
         }
         if (g_snapAttrChecked.load() == kSnapAttrChecks) logf("snapshot file-check self-check passed (%d files)", kSnapAttrChecks);
     }
-    *data = it->second;
+    *data = ent->data;
     g_snapAttrHits++;
     return true;
 }
@@ -671,11 +852,11 @@ static int32_t hk_FileGetAttributes(Il2CppString* path, void* mi) {
         return orig_FileGetAttributes(path, mi);
     Snapshot* sn = my_snap();
     if (!sn) return orig_FileGetAttributes(path, mi);
-    std::u16string key = dir_key(path->chars, (size_t)path->length);
-    DWORD attrs;
-    if (auto f = sn->files.find(key); f != sn->files.end()) attrs = f->second.dwFileAttributes;
-    else if (auto d = sn->subdirs.find(key); d != sn->subdirs.end()) attrs = d->second.dwFileAttributes;
-    else return orig_FileGetAttributes(path, mi);
+    static thread_local std::u16string key;
+    dir_key_into(key, path->chars, (size_t)path->length);
+    const SnapEnt* ent = sn->tree.entry(key);
+    if (!ent) return orig_FileGetAttributes(path, mi);
+    DWORD attrs = ent->data.dwFileAttributes;
     if (g_getAttrsChecked.load() < kSnapAttrChecks) {
         int c = ++g_getAttrsChecked;
         int32_t real = orig_FileGetAttributes(path, mi);
@@ -712,8 +893,10 @@ static bool hk_MonoIOExists(CharSpan* s, int32_t* err, void* mi) {
     // folders that exist; the snapshot lists those too, so leave them to the game.
     Snapshot* sn = n && n < MAX_PATH ? my_snap() : nullptr;
     if (sn) {
-        std::u16string key = dir_key(s->p, n);
-        if (sn->dirs.count(key) || sn->subdirs.count(key)) {
+        static thread_local std::u16string key;
+        dir_key_into(key, s->p, n);
+        const SnapEnt* ent = nullptr;
+        if (sn->tree.dir(key) || ((ent = sn->tree.entry(key)) != nullptr && ent->is_dir())) {
             if (g_existsChecked.load() < kSnapAttrChecks) {
                 int c = ++g_existsChecked;
                 if (!orig_MonoIOExists(s, err, mi)) {
@@ -795,18 +978,6 @@ static bool game_listing(Il2CppString* folder, std::vector<std::u16string>& out)
     try { return run_enumerable(orig_EnumerateFiles(folder, nullptr), out); } catch (...) { return false; }
 }
 
-static Il2CppArray* make_string_array(const std::vector<std::u16string>& v) {
-    Il2CppArray* arr = p_array_new(g_stringClass, v.size());
-    if (!arr) return nullptr;
-    auto** slots = (void**)((uint8_t*)arr + kArrayData);
-    for (size_t i = 0; i < v.size(); i++) {
-        Il2CppString* str = p_string_new_utf16(v[i].data(), (int32_t)v[i].size());
-        if (!str) return nullptr;
-        p_wbarrier_arr(arr, &slots[i], str);
-    }
-    return arr;
-}
-
 // Directory.EnumerateFiles(root, "*", options) with RecurseSubdirectories, from the snapshot.
 static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* pattern, Il2CppObject* opts, void* mi) {
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
@@ -817,41 +988,51 @@ static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* patter
     uint32_t skip = at<uint32_t>(opts, 0x18);
     if (!recurse || special || (skip & FILE_ATTRIBUTE_READONLY)) return orig_EnumerateFiles3(path, pattern, opts, mi);
     std::u16string rootKey = dir_key(path->chars, (size_t)path->length);
-    if (!sn->dirs.count(rootKey)) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    if (!sn->tree.dir(rootKey)) return orig_EnumerateFiles3(path, pattern, opts, mi);
     // Same order as the game's enumerator: breadth-first, each folder's entries in OS order;
     // entries with a skipped attribute are neither returned nor descended into.
     std::u16string base(path->chars, (size_t)path->length);
     char16_t last = base.back();
     if (last != u'\\' && last != u'/') base += u'\\';
-    std::vector<std::u16string> out;
-    std::deque<std::pair<std::u16string, std::u16string>> q;  // folder key, path relative to the root
-    q.emplace_back(rootKey, std::u16string());
-    while (!q.empty()) {
-        auto [key, rel] = std::move(q.front());
-        q.pop_front();
-        auto it = sn->dirs.find(key);
-        if (it == sn->dirs.end() || !it->second.ok) return orig_EnumerateFiles3(path, pattern, opts, mi);
-        for (const SnapEnt& e : it->second.ents) {
+    struct Step { const SnapDir* dir; std::u16string key, path; };  // path: with a separator at the end
+    std::vector<Step> steps;
+    steps.push_back({sn->tree.dir(rootKey), rootKey, base});
+    size_t total = 0;
+    for (size_t i = 0; i < steps.size(); i++) {
+        if (!steps[i].dir || !steps[i].dir->ok) return orig_EnumerateFiles3(path, pattern, opts, mi);
+        const SnapDir& d = *steps[i].dir;
+        for (const SnapEnt& e : d.ents) {
             if (skip & e.data.dwFileAttributes) continue;
-            if (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                q.emplace_back(key + u"\\" + pf_key(e.name.data(), e.name.size()), rel.empty() ? e.name : rel + u"\\" + e.name);
-                continue;
-            }
-            std::u16string full = base;
-            if (!rel.empty()) { full += rel; full += u'\\'; }
-            full += e.name;
-            out.push_back(std::move(full));
+            if (!e.is_dir()) { total++; continue; }
+            std::u16string key = steps[i].key;
+            if (key.back() != u'\\') key += u'\\';
+            key += e.key();
+            const SnapDir* sub = sn->tree.dir(key);
+            steps.push_back({sub, std::move(key), steps[i].path + e.name + u"\\"});
         }
     }
+    auto each_file = [&](auto&& fn) {
+        std::u16string full;
+        for (const Step& st : steps)
+            for (const SnapEnt& e : st.dir->ents) {
+                if ((skip & e.data.dwFileAttributes) || e.is_dir()) continue;
+                full.assign(st.path);
+                full += e.name;
+                if (!fn(full)) return false;
+            }
+        return true;
+    };
     // Each Songs folder is checked the first time it's walked in a session (an empty result is
     // returned but checked again next time).
     static std::mutex verifiedMu;
     static std::vector<std::u16string> verified;
     bool known;
     { std::lock_guard<std::mutex> lk(verifiedMu); known = std::find(verified.begin(), verified.end(), rootKey) != verified.end(); }
-    if (!known && g_walkPassed && !out.empty()) known = true;  // passed before with this FST version
+    if (!known && g_walkPassed && total) known = true;  // passed before with this FST version
     if (!known) {
-        std::vector<std::u16string> theirs;
+        std::vector<std::u16string> theirs, out;
+        out.reserve(total);
+        each_file([&](const std::u16string& f) { out.push_back(f); return true; });
         bool ok = false;
         try { ok = run_enumerable(orig_EnumerateFiles3(path, pattern, opts, mi), theirs); } catch (...) { ok = false; }
         if (!ok || theirs != out) {
@@ -867,8 +1048,17 @@ static Il2CppObject* hk_EnumerateFiles3(Il2CppString* path, Il2CppString* patter
         if (!out.empty()) { g_walkPassed = 1; mid_check_save(); }
         logf("folder walk self-check passed (%zu files)", out.size());
     }
-    Il2CppArray* arr = make_string_array(out);
+    Il2CppArray* arr = p_array_new(g_stringClass, total);
     if (!arr) return orig_EnumerateFiles3(path, pattern, opts, mi);
+    auto** slots = (void**)((uint8_t*)arr + kArrayData);
+    size_t at = 0;
+    bool built = each_file([&](const std::u16string& f) {
+        Il2CppString* str = p_string_new_utf16(f.data(), (int32_t)f.size());
+        if (!str || at >= total) return false;
+        p_wbarrier_arr(arr, &slots[at++], str);
+        return true;
+    });
+    if (!built) return orig_EnumerateFiles3(path, pattern, opts, mi);
     return (Il2CppObject*)arr;
 }
 
@@ -931,25 +1121,27 @@ static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
     if (!g_stringClass) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
     Il2CppString* full = at<Il2CppString*>(self, kFsiFullPath);
     if (!g_fileInfoClass || !g_stringClass || !full || full->length <= 0) return orig_DirInfoEnumerateFiles(self, mi);
-    auto d = sn->dirs.find(dir_key(full->chars, (size_t)full->length));
-    if (d == sn->dirs.end() || !d->second.ok) return orig_DirInfoEnumerateFiles(self, mi);
+    static thread_local std::u16string key;
+    dir_key_into(key, full->chars, (size_t)full->length);
+    const SnapDir* d = sn->tree.dir(key);
+    if (!d || !d->ok) return orig_DirInfoEnumerateFiles(self, mi);
     size_t n = 0;
-    for (const SnapEnt& e : d->second.ents) if (!(e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) n++;
+    for (const SnapEnt& e : d->ents) if (!e.is_dir()) n++;
     Il2CppArray* arr = p_array_new(g_fileInfoClass, n);
     if (!arr) return orig_DirInfoEnumerateFiles(self, mi);
     // Path.Join(the folder's full path without a trailing separator, name)
     std::u16string dir(full->chars, (size_t)full->length);
     while (dir.size() > 3 && (dir.back() == u'\\' || dir.back() == u'/')) dir.pop_back();
-    bool sep = dir.back() == u'\\' || dir.back() == u'/';
+    if (dir.back() != u'\\' && dir.back() != u'/') dir += u'\\';
+    const size_t dirLen = dir.size();
     auto ctor = (void (*)(Il2CppObject*, Il2CppString*, Il2CppString*, Il2CppString*, bool, void*))(g_base + RVA_FileInfoCtorInternal);
     auto** slots = (void**)((uint8_t*)arr + kArrayData);
     size_t i = 0;
-    for (const SnapEnt& e : d->second.ents) {
-        if (e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::u16string p = dir;
-        if (!sep) p += u'\\';
-        p += e.name;
-        Il2CppString* ps = p_string_new_utf16(p.data(), (int32_t)p.size());
+    for (const SnapEnt& e : d->ents) {
+        if (e.is_dir()) continue;
+        dir.resize(dirLen);
+        dir += e.name;
+        Il2CppString* ps = p_string_new_utf16(dir.data(), (int32_t)dir.size());
         Il2CppString* ns = p_string_new_utf16(e.name.data(), (int32_t)e.name.size());
         Il2CppObject* fi = il2cpp.object_new(g_fileInfoClass);
         if (!ps || !ns || !fi) return orig_DirInfoEnumerateFiles(self, mi);
@@ -974,11 +1166,13 @@ static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
 static Il2CppObject* hk_EnumerateFiles(Il2CppString* path, void* mi) {
     // From the snapshot when there is one (the same check as the prefetch listings below applies).
     if (Snapshot* sn = (!g_listOff && g_stringClass && t_inScanLoop && path && path->length > 0) ? my_snap() : nullptr) {
-        auto it = sn->dirs.find(dir_key(path->chars, (size_t)path->length));
-        if (it != sn->dirs.end() && it->second.ok) {
+        static thread_local std::u16string key;
+        dir_key_into(key, path->chars, (size_t)path->length);
+        const SnapDir* d = sn->tree.dir(key);
+        if (d && d->ok) {
             std::vector<std::u16string> names;
-            for (const SnapEnt& e : it->second.ents)
-                if (!(e.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(e.name);
+            names.reserve(d->ents.size());
+            for (const SnapEnt& e : d->ents) if (!e.is_dir()) names.push_back(e.name);
             if (Il2CppArray* arr = make_path_array(path, names)) {
                 bool ok = true;
                 if (g_listChecked.load() < kListChecks) {
@@ -998,16 +1192,18 @@ static Il2CppObject* hk_EnumerateFiles(Il2CppString* path, void* mi) {
     }
     Prefetch* p = g_pf.load(std::memory_order_acquire);
     if (!p || !t_inScanLoop || g_listOff || !g_stringClass || !path || path->length <= 0) return orig_EnumerateFiles(path, mi);
-    Prefetch::Listing listing;
+    struct { std::vector<std::u16string> names; } listing;
+    auto at = p->index.find(dir_key(path->chars, (size_t)path->length));
+    if (at == p->index.end()) { p->listMiss++; return orig_EnumerateFiles(path, mi); }
+    bool have = false, wake;
     {
         std::lock_guard<std::mutex> lk(p->mu);
-        auto it = p->listings.find(pf_key(path->chars, (size_t)path->length));
-        if (it == p->listings.end()) { p->listMiss++; return orig_EnumerateFiles(path, mi); }
-        listing = std::move(it->second);
-        p->listings.erase(it);
-        if (listing.idx > p->consumer) p->consumer = listing.idx;
+        PfSlot& slot = p->slots[at->second];
+        if (slot.state == PfSlot::kDone && !slot.listed && !slot.names.empty()) { listing.names = std::move(slot.names); slot.names.clear(); have = true; }
+        wake = pf_reached(p, at->second);
     }
-    p->cv.notify_all();
+    if (wake) p->cv.notify_all();
+    if (!have) { p->listMiss++; return orig_EnumerateFiles(path, mi); }
     Il2CppArray* arr = make_path_array(path, listing.names);
     if (!arr) return orig_EnumerateFiles(path, mi);
     if (g_listChecked.load() < kListChecks) {

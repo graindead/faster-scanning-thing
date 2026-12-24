@@ -13,6 +13,9 @@ static std::atomic<void*> g_byteArrayClass{nullptr};  // set after a verified fi
 static std::atomic<bool> g_md5Off{false};
 static std::atomic<uint64_t> g_md5Fast{0};
 
+// Set while the native chart step asks for the checksum: the array it has just compared with t_lastChart.
+static thread_local const Il2CppArray* t_sameAsPre = nullptr;
+
 static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int32_t offset, int32_t count, void* mi) {
     void* cls = g_byteArrayClass.load(std::memory_order_acquire);
     bool argsOk = data && offset == 0 && count >= 0 && (uintptr_t)count <= data->max_length;
@@ -20,7 +23,7 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
     uint8_t digest[16];
     PfFile* pre = t_lastChart.get();
     if (cls && pre && pre->data.size() == (size_t)count &&
-        memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0) {
+        (data == t_sameAsPre || memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0)) {
         std::copy_n(pre->md5, sizeof digest, digest);  // same bytes, so same digest
         if (Prefetch* p = g_pf.load()) p->md5Hits++;
     } else if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, (PUCHAR)data + kArrayData, (ULONG)count, digest, 16) != 0) {
@@ -116,7 +119,7 @@ static NativeStep g_mid(".mid", L"FST_MIDSCAN"), g_chart(".chart", L"FST_CHARTSC
 // between game sessions: once kMidCheck charts of a type have matched with this FST
 // version, later sessions (and small F9 rescans) skip straight to the native path. After
 // that, one chart in kMidSpotCheck is still compared. A failure resets that count to 0.
-static constexpr int kMidSpotCheck = 64;
+static constexpr int kMidSpotCheck = 512;
 static wchar_t g_midCheckPath[MAX_PATH];
 static std::mutex g_midCheckMu;
 
@@ -254,7 +257,12 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         k.native++;
         return false;
     }
-    bool ok = game_ComputeChecksum(song, false, nullptr);
+    bool ok;
+    {
+        struct Guard { ~Guard() { t_sameAsPre = nullptr; } } guard;
+        t_sameAsPre = usePre ? got->arr : nullptr;
+        ok = game_ComputeChecksum(song, false, nullptr);
+    }
     int allowDup = allow_duplicates();
     if (allowDup < 0) { logf("native chart step: duplicate setting unreadable; off"); g_mid.off = true; g_chart.off = true; return ok; }
     if (!allowDup) {

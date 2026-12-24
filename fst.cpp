@@ -455,6 +455,8 @@ static int collect_paths(Il2CppArray* items, int32_t size, std::vector<std::u16s
     }
 }
 
+#include "fst_names.h"
+
 static void hk_WriteCache(Il2CppObject* self, void* mi) {
     std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> attrs;
     void* cls = *(void**)(g_base + RVA_SongListOwnerTypeInfo);
@@ -463,6 +465,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
     Il2CppArray* items = list ? at<Il2CppArray*>(list, 0x10) : nullptr;
     int32_t size = list ? at<int32_t>(list, 0x18) : 0;
     std::vector<std::u16string> paths;
+    if (items && size > 0 && (uintptr_t)size <= items->max_length) drop_repeated_names(items, size);
     if (items && size > 0 && (uintptr_t)size <= items->max_length && collect_paths(items, size, paths)) {
         ULONGLONG t0 = GetTickCount64();
         std::vector<WIN32_FILE_ATTRIBUTE_DATA> data(paths.size());
@@ -471,6 +474,11 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
         // everything else is asked of the OS, on several threads.
         std::unique_ptr<WriteHint> hint(g_writeHint.exchange(nullptr));
         if (hint && (g_writeHintOff || GetTickCount64() - hint->at > 30000)) hint.reset();
+        {   // the game also writes some song.ini files between the scan loop and here (songs whose song.ini changed)
+            std::lock_guard<std::mutex> lk(g_writtenMu);
+            if (hint) hint->written.insert(g_written.begin(), g_written.end());
+            g_written.clear();
+        }
         std::vector<size_t> ask;
         ask.reserve(hint ? 4096 : paths.size());
         size_t fromSnap = 0;
@@ -479,8 +487,8 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
                 std::u16string k = attr_key(paths[j].data(), paths[j].size());
                 size_t slash = k.rfind(u'\\');
                 if (slash != std::u16string::npos && hint->qualifies(k.substr(0, slash))) {
-                    auto it = hint->files.find(k);
-                    if (it != hint->files.end()) { data[j] = it->second; ok[j] = 2; fromSnap++; continue; }
+                    const SnapEnt* e = hint->tree.entry(k);
+                    if (e && !e->is_dir()) { data[j] = e->data; ok[j] = 2; fromSnap++; continue; }
                 }
             }
             ask.push_back(j);
@@ -519,6 +527,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
                 }
         };
         unsigned n = std::max(2u, std::min(16u, std::thread::hardware_concurrency()));
+        n = std::min(n, (unsigned)(ask.size() / 64 + 1));
         std::vector<std::thread> ths;
         for (unsigned i = 0; i < n; i++) ths.emplace_back(work);
         for (auto& t : ths) t.join();
