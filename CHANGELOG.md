@@ -16,6 +16,8 @@
   already in memory, a full scan went from 13.1 s to 11.7 s from starting the game.
 - Fixed: `song.ini` files the game writes late in a rescan could be saved in the song cache with
   their old time, so the next scan read those songs again.
+- Fixed: the folder listing FST keeps during a scan could be cleared while in use if the PC went to
+  sleep in the middle of one. Memory kept for a cancelled scan is now freed after a minute.
 - Tested against v2.1.0 on a 32,000-chart library: the same songs in the same order with the same
   details, and an identical `songcache.bin` for full scans.
 

@@ -15,6 +15,7 @@ static std::atomic<uint64_t> g_md5Fast{0};
 
 // Set while the native chart step asks for the checksum: the array it has just compared with t_lastChart.
 static thread_local const Il2CppArray* t_sameAsPre = nullptr;
+static thread_local const PfFile* t_samePre = nullptr;
 
 static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int32_t offset, int32_t count, void* mi) {
     void* cls = g_byteArrayClass.load(std::memory_order_acquire);
@@ -23,7 +24,7 @@ static Il2CppArray* fast_compute_hash(Il2CppObject* alg, Il2CppArray* data, int3
     uint8_t digest[16];
     PfFile* pre = t_lastChart.get();
     if (cls && pre && pre->data.size() == (size_t)count &&
-        (data == t_sameAsPre || memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0)) {
+        ((data == t_sameAsPre && pre == t_samePre) || memcmp(pre->data.data(), (uint8_t*)data + kArrayData, (size_t)count) == 0)) {
         std::copy_n(pre->md5, sizeof digest, digest);  // same bytes, so same digest
         if (Prefetch* p = g_pf.load()) p->md5Hits++;
     } else if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, (PUCHAR)data + kArrayData, (ULONG)count, digest, 16) != 0) {
@@ -259,8 +260,9 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     }
     bool ok;
     {
-        struct Guard { ~Guard() { t_sameAsPre = nullptr; } } guard;
+        struct Guard { ~Guard() { t_sameAsPre = nullptr; t_samePre = nullptr; } } guard;
         t_sameAsPre = usePre ? got->arr : nullptr;
+        t_samePre = usePre ? pre : nullptr;
         ok = game_ComputeChecksum(song, false, nullptr);
     }
     int allowDup = allow_duplicates();
@@ -285,6 +287,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
 
 // ---------------------------------------------------------------- scan timing (log only)
 static void hk_ScanLoop(Il2CppObject* self, void* mi) {
+    SnapBusy busy;
     uint64_t f0 = g_fast, s0 = g_slow, p0 = g_poolNonEmpty, m0 = g_md5Fast, g0 = g_getFast, o0 = g_getOrig;
     ULONGLONG t0 = GetTickCount64();
     struct Guard { ~Guard() { t_inScanLoop = false; t_snapWanted = false; pf_stop(); keep_for_write(); snap_free(); } } guard;

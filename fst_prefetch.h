@@ -494,6 +494,11 @@ static void mid_check_save();
 static std::atomic<uint64_t> g_snapAttrHits{0}, g_snapListHits{0};
 static constexpr int kSnapAttrChecks = 300;
 
+// Set on a thread's behalf while it loads the cache, scans or writes the cache: the menu code
+// must not clear the snapshot then, however long ago it was last used (a PC that slept mid-scan).
+static std::atomic<int> g_snapBusy{0};
+struct SnapBusy { SnapBusy() { g_snapBusy++; } ~SnapBusy() { g_snapBusy--; } };
+
 static void snap_free() { delete g_snap.exchange(nullptr); }
 
 // For the song cache write at the end of a scan: the write looks up the times of every
@@ -643,7 +648,7 @@ static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
     std::condition_variable cv;
     std::vector<std::u16string> q;     // folders any thread may take
     std::atomic<unsigned> waiting{0};  // threads with nothing to do (changed with mu held)
-    std::atomic<size_t> ndirs{0};
+    std::atomic<size_t> ndirs{0}, nfound{0};
     std::atomic<bool> abort{false};
     bool done = false;
     for (const auto& r : roots) {
@@ -655,7 +660,8 @@ static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
     std::vector<std::vector<std::pair<std::u16string, SnapDir>>> found(n);
     // Each thread works through the folders it finds itself and only shares when another has run dry.
     auto worker = [&](unsigned me) {
-        std::vector<std::u16string> mine;
+        std::deque<std::u16string> mine;  // oldest first, so a link loop is met near the top, not followed to the bottom
+        std::vector<std::u16string> subs;
         size_t files = 0;
         while (!abort) {
             if (mine.empty()) {
@@ -667,10 +673,13 @@ static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
                 size_t take = std::max<size_t>(1, q.size() / n);
                 for (; take; take--) { mine.push_back(std::move(q.back())); q.pop_back(); }
             }
-            std::u16string dir = std::move(mine.back());
-            mine.pop_back();
+            std::u16string dir = std::move(mine.front());
+            mine.pop_front();
             SnapDir sd;
-            DWORD err = snap_list(dir, sd, mine);
+            subs.clear();
+            DWORD err = snap_list(dir, sd, subs);
+            size_t known = nfound += subs.size();
+            std::move(subs.begin(), subs.end(), std::back_inserter(mine));
             if (err) {
                 std::lock_guard<std::mutex> lk(mu);
                 sn->complete = false;
@@ -678,7 +687,8 @@ static Snapshot* take_snapshot(const std::vector<std::u16string>& roots) {
             }
             for (const SnapEnt& e : sd.ents) files += !e.is_dir();
             found[me].emplace_back(dir_key(dir.data(), dir.size()), std::move(sd));
-            if (++ndirs > 2000000) { std::lock_guard<std::mutex> lk(mu); abort = true; cv.notify_all(); }  // a link loop, most likely
+            ndirs++;
+            if (known > 2000000) { std::lock_guard<std::mutex> lk(mu); abort = true; cv.notify_all(); }  // a link loop, most likely
             if (waiting && mine.size() > 1) {
                 std::lock_guard<std::mutex> lk(mu);
                 size_t give = mine.size() / 2;  // the oldest ones: usually the biggest branches
@@ -744,6 +754,7 @@ static Snapshot* build_snapshot() {
 }
 
 static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
+    SnapBusy busy;
     snap_free();
     t_snapWanted = g_snapEnabled;  // a scan may follow; the snapshot is taken when first needed
     t_preSnapChecks = 0;
@@ -758,8 +769,12 @@ static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
          (unsigned long long)(g_dirListHits - d0));
 }
 
-// Called from the menu code: a snapshot nobody has used for a minute isn't needed any more.
+// Called from the menu code: a snapshot nobody has used for a minute isn't needed any more, nor
+// are the times kept for a cache write that never came (a cancelled scan).
 static void snap_expire() {
+    if (g_snapBusy) return;
+    WriteHint* hint = g_writeHint.load(std::memory_order_acquire);
+    if (hint && GetTickCount64() - hint->at > 60000) delete g_writeHint.exchange(nullptr);
     Snapshot* sn = g_snap.load(std::memory_order_acquire);
     if (sn && GetTickCount64() - sn->lastUse > 60000) delete g_snap.exchange(nullptr);
 }

@@ -34,6 +34,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -458,6 +459,7 @@ static int collect_paths(Il2CppArray* items, int32_t size, std::vector<std::u16s
 #include "fst_names.h"
 
 static void hk_WriteCache(Il2CppObject* self, void* mi) {
+    SnapBusy busy;
     std::unordered_map<std::u16string, WIN32_FILE_ATTRIBUTE_DATA> attrs;
     void* cls = *(void**)(g_base + RVA_SongListOwnerTypeInfo);
     void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
