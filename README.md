@@ -162,6 +162,11 @@ you hit in each section and so on. It only ever holds the last song. FST copies 
 `FST.plays`, next to the dll, one play to a line, and Truss adds them to Missed notes the next
 time it's open.
 
+The game's results only count your misses by section. FST adds which notes they were: when the game
+takes each player down after a song, FST reads the hit or missed mark the game keeps on every note,
+and puts the missed ones' positions in the chart (in ticks) at the end of that line, as
+`fst_missed`. Truss uses them for Weak spots. Nothing runs while you're playing.
+
 FST only reads the game's file, on a low-priority thread that looks once a second whether it has
 changed, and nothing leaves your computer. If the game closes right after a song, that play is
 added the next time it starts. When `FST.plays` is over 8 MB (roughly 1,500 plays) as the game

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The play history has every missed note.** The game's results only say how many notes you missed
+  in each section. FST now adds which notes they were to each play in `FST.plays`, read once as the
+  song ends, so Truss can show which patterns you miss most.
+
 ## v2.2.0
 
 - **Scans leave room for other programs.** Windows Defender checks each song file as it's opened and

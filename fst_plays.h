@@ -7,12 +7,125 @@
 // scorestats.json, over the last ones. A thread of FST's own looks at that file's size and time
 // once a second and copies each new one to the end of FST.plays, next to the dll, one play to a
 // line, so Truss (or anything else) can read the plays it wasn't open for.
-// Nothing in the game is patched or called for this, so it doesn't depend on the game's build.
 // The game's file is only read, and only once it has stopped changing.
-// FST_PLAYS=0 turns this off.
+// Those results only count misses by section, so FST adds which notes they were: the game marks
+// every note hit or missed, and when it takes a player down after a song, FST copies the missed
+// ones' places in the chart (see "missed notes" below). That is the one part that hooks the game;
+// on a build it doesn't know, plays are kept without it.
+// FST_PLAYS=0 turns all of this off.
 static wchar_t g_playsPath[MAX_PATH];
 static constexpr size_t kResultsMax = 4 << 20;     // a results file is a few KB
 static constexpr size_t kPlaysMax = 8 << 20;       // over this when the game starts, the oldest half goes
+
+// ---- missed notes
+// void BasePlayer.OnDestroy(): Unity calls it once for each player when the song's scene goes
+// away, before the results are shown. Nothing here runs while a song is played.
+static constexpr uintptr_t RVA_PlayerOnDestroy = 0x2e8290;
+static const uint8_t kPlayerOnDestroyPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};  // push rbx; sub rsp, 0x20
+static constexpr size_t kBpNotes = 0x140;                                                // BasePlayer: List<Note>, cleared in OnDestroy
+static constexpr size_t kNoteTick = 0x40, kNoteKind = 0x7c, kNoteState = 0x84;           // Note
+static constexpr uint32_t kNoteChild = 4;                                                // a chord's further notes
+static constexpr uint16_t kNoteHit = 1, kNoteMissed = 2;
+static constexpr uintptr_t kNotesMax = 200000;
+static const char kMissedKey[] = ",\"fst_missed\":";
+
+// One player's song: how many notes were hit, out of how many, and the ticks of the missed ones.
+struct Missed { uint32_t notes = 0, hit = 0; std::vector<int64_t> ticks; };
+static std::mutex g_missedLock;
+static std::vector<Missed> g_missed;  // the players of the last song
+static ULONGLONG g_missedAt;
+static MenuUpdateFn orig_PlayerOnDestroy;
+
+// Counts the notes, and copies the missed ones' ticks where there is room. False: not as expected.
+static bool read_missed(Il2CppObject* player, uint32_t& notes, uint32_t& hit, uint32_t& missed, int64_t* ticks, size_t room) {
+    notes = hit = missed = 0;
+    __try {
+        Il2CppObject* list = at<Il2CppObject*>(player, kBpNotes);
+        Il2CppArray* all = list ? at<Il2CppArray*>(list, 0x10) : nullptr;
+        int32_t size = list ? at<int32_t>(list, 0x18) : 0;
+        if (!all || size < 0 || (uintptr_t)size > all->max_length || (uintptr_t)size > kNotesMax) return false;
+        auto** note = (Il2CppObject**)((uint8_t*)all + kArrayData);
+        for (int32_t i = 0; i < size; i++) {
+            if (!note[i] || (at<uint32_t>(note[i], kNoteKind) & kNoteChild)) continue;
+            notes++;
+            uint16_t state = at<uint16_t>(note[i], kNoteState);
+            if (state & kNoteHit) hit++;
+            else if (state & kNoteMissed) {
+                if (missed < room) ticks[missed] = at<int64_t>(note[i], kNoteTick);
+                missed++;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Only reads the game's notes, into FST's own memory: nothing of the game's is written, so what
+// it does with the score can't differ. Whatever goes wrong in here ends in here.
+static void keep_missed(Il2CppObject* player) noexcept {
+    try {
+        Missed m;
+        uint32_t missed = 0, again = 0;
+        if (!read_missed(player, m.notes, m.hit, missed, nullptr, 0) || !m.notes) return;
+        m.ticks.resize(missed);
+        if (!read_missed(player, m.notes, m.hit, again, m.ticks.data(), missed) || again != missed) return;
+        std::lock_guard<std::mutex> lk(g_missedLock);
+        // A song's players go together; older ones are from a song that was left early.
+        ULONGLONG now = GetTickCount64();
+        if (now - g_missedAt > 1000) g_missed.clear();
+        g_missedAt = now;
+        g_missed.push_back(std::move(m));
+    } catch (...) {
+    }
+}
+
+static void hk_PlayerOnDestroy(Il2CppObject* self, void* mi) {
+    keep_missed(self);
+    orig_PlayerOnDestroy(self, mi);
+}
+
+static void install_missed(uint8_t*& nearMem) {
+    wchar_t v[4];
+    if (GetEnvironmentVariableW(L"FST_PLAYS", v, 4) && v[0] == L'0') return;
+    uint8_t* fn = (uint8_t*)(g_base + RVA_PlayerOnDestroy);
+    if (memcmp(fn, kPlayerOnDestroyPrologue, sizeof kPlayerOnDestroyPrologue) != 0) {
+        logf("play history: player code is not what FST expects; plays are kept without their missed notes");
+        return;
+    }
+    orig_PlayerOnDestroy = (MenuUpdateFn)hook_prologue(nearMem, fn, sizeof kPlayerOnDestroyPrologue, (void*)hk_PlayerOnDestroy);
+    logf("play history: missed notes ready");
+}
+
+// The play with its missed notes added at the end, one entry for each player:
+//   ,"fst_missed":[{"notes":820,"hit":818,"ticks":[1920,2112]}]}
+// Whoever reads them matches an entry to a player by its two counts.
+static std::string with_missed(std::string line) {
+    std::lock_guard<std::mutex> lk(g_missedLock);
+    if (g_missed.empty() || line.empty() || line.back() != '}') return line;
+    line.pop_back();
+    line += kMissedKey;
+    char sep = '[';
+    for (const Missed& m : g_missed) {
+        line += sep;
+        line += "{\"notes\":" + std::to_string(m.notes) + ",\"hit\":" + std::to_string(m.hit) + ",\"ticks\":[";
+        for (size_t i = 0; i < m.ticks.size(); i++) {
+            if (i) line += ',';
+            line += std::to_string(m.ticks[i]);
+        }
+        line += "]}";
+        sep = ',';
+    }
+    line += "]}";
+    return line;
+}
+
+// A line as the game wrote it, without what FST added.
+static std::string without_missed(std::string line) {
+    size_t at = line.rfind(kMissedKey);
+    if (at != std::string::npos) line.replace(at, std::string::npos, "}");
+    return line;
+}
 
 static bool read_whole(const wchar_t* path, size_t most, std::string& out) {
     out.clear();
@@ -105,7 +218,7 @@ static std::wstring results_path() {
 
 static DWORD WINAPI plays_thread(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    std::string last = open_plays();
+    std::string last = without_missed(open_plays());
     logf("play history ready (FST.plays)");
     WIN32_FILE_ATTRIBUTE_DATA before = {}, done = {};
     auto same = [](const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE_DATA& b) {
@@ -121,9 +234,16 @@ static DWORD WINAPI plays_thread(void*) {
             // The same as a second ago: the game has finished writing it.
             if (same(now, before) && read_whole(results.c_str(), kResultsMax, json) && !(line = one_line(json)).empty()) {
                 // (The first one read may be the last play of the time before.)
-                if (line == last || write_whole(g_playsPath, FILE_APPEND_DATA, OPEN_ALWAYS, line + '\n')) {
-                    if (line != last) logf("play kept in FST.plays");
+                bool kept = line == last;
+                if (!kept) {
+                    std::string full = with_missed(line);
+                    kept = write_whole(g_playsPath, FILE_APPEND_DATA, OPEN_ALWAYS, full + '\n');
+                    if (kept) logf("play kept in FST.plays%s", full.size() > line.size() ? ", with its missed notes" : "");
+                }
+                if (kept) {
                     last = std::move(line);
+                    std::lock_guard<std::mutex> lk(g_missedLock);
+                    g_missed.clear();
                     done = now;
                 } else if (!warned) {
                     warned = true;

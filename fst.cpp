@@ -814,6 +814,7 @@ static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void*
 }
 
 #include "fst_highways.h"
+#include "fst_plays.h"
 
 // ---------------------------------------------------------------- init
 static DWORD WINAPI init_thread(void*) {
@@ -1087,6 +1088,9 @@ static DWORD WINAPI init_thread(void*) {
         logf("F9 hotkey code is not what FST expects; off");
     }
     install_highways(nearMem);
+#ifndef FST_ONLY_F9
+    install_missed(nearMem);
+#endif
     return 0;
 }
 
@@ -1107,8 +1111,6 @@ static void enable_long_paths() {
     if (enabled && enabled()) logf("long paths: on");
     else logf("long paths: Windows' \"Enable Win32 long paths\" setting is off, so songs with paths of 260+ characters still won't load");
 }
-
-#include "fst_plays.h"
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
