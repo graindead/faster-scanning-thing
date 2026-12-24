@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.3.0
 
 - **The play history has every missed note.** The game's results only say how many notes you missed
   in each section. FST now adds which notes they were to each play in `FST.plays`, read once as the
