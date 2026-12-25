@@ -273,10 +273,27 @@ struct SongSelectPlace { bool valid = false, haveSong = false; int row = 0, sort
 static SongSelectPlace g_place;
 static void save_song_select_place(Il2CppObject* menu);
 
+// With no song cache the game scans by itself on the title screen without showing it. F9 then
+// brings up the scanning screen, in the way the game does it when Play is chosen during that scan
+// (SongScan 0x120020). The scan keeps its texts up to date either way, and hides the screen when
+// it ends.
+static bool show_running_scan(Il2CppObject* ss) {
+    Il2CppObject* container = at<Il2CppObject*>(ss, kSsContainer);
+    if (online_client() || !on_screen(at<Il2CppObject*>(ss, kSsMainMenu))) return false;
+    if (!unity_alive(container) || game_ActiveInHierarchy(container, nullptr)) return false;
+    game_SetActive(container, true, nullptr);
+    *(uint8_t*)((uint8_t*)ss + kSsWaitForFinish) = 1;
+    logf("F9: a scan was already running; showing its screen");
+    return true;
+}
+
 static void try_hotkey_scan(bool fromRequest) {
     Il2CppObject* ss = find_song_scan();
     if (!ss) { refuse(fromRequest, "song scanner not found here", "Clone Hero's song scanner isn't ready yet"); return; }
-    if (at<uint8_t>(ss, kSsIsScanning)) { refuse(fromRequest, "already scanning", "A scan is already running"); return; }
+    if (at<uint8_t>(ss, kSsIsScanning)) {
+        if (fromRequest || !show_running_scan(ss)) refuse(fromRequest, "already scanning", "A scan is already running");
+        return;
+    }
     bool online = online_client() != nullptr;
     if (online) {
         if (!g_onlineF9) { refuse(fromRequest, "online rescan is turned off (FST_ONLINE_F9=0)", "Online rescan is turned off (FST_ONLINE_F9=0)"); return; }
@@ -530,7 +547,7 @@ static bool rebuild_song_select(Il2CppObject* menu) {
         *(int32_t*)((uint8_t*)menu + kMenuScroll) = scroll;
         *(int32_t*)((uint8_t*)menu + kMenuRow) = sel - scroll;
     }
-    (*(void (**)(Il2CppObject*, void*))(k + 0x1a8))(menu, *(void**)(k + 0x1b0));  // what Select(â€¦, true) runs
+    (*(void (**)(Il2CppObject*, void*))(k + 0x1a8))(menu, *(void**)(k + 0x1b0));  // what Select(…, true) runs
     return true;
 }
 

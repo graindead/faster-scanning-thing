@@ -95,7 +95,10 @@ In an online lobby, F9 rescans and then sends your updated song list to the serv
 the game does when you join, so the shared song list updates without rejoining. If the rescan
 didn't change anything, nothing is sent.
 
-F9 is only used when Clone Hero is the focused window and no scan is already running:
+With no song cache at all, the game scans by itself on the title screen without showing it. Press
+F9 on the main menu to bring up the scanning screen.
+
+F9 only starts a scan when Clone Hero is the focused window and no scan is already running:
 
 | | Where F9 works |
 |---|---|

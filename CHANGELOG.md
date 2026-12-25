@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **F9 shows a scan that's already running.** Without a song cache, the game scans on the title
+  screen without showing it. Pressing F9 there now brings up the usual scanning screen.
+- **Readable names in the log again.** Since v1.7.4 `FST.log` showed the game's scrambled class
+  names instead of readable ones like `TempoChange` or `StarPowerPhrase`.
+
 ## v2.4.0
 
 - **A highway layout for each lobby size.** F8 now sets the layout for songs with as many players as
