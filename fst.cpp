@@ -52,7 +52,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "2.4.0";
+static const char* kVersion = "2.4.1";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6169-final GameAssembly.dll

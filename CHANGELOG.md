@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.4.1
 
 - **F9 shows a scan that's already running.** Without a song cache, the game scans on the title
   screen without showing it. Pressing F9 there now brings up the usual scanning screen.
