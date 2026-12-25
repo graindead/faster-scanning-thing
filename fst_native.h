@@ -116,7 +116,7 @@ struct NativeStep {
 };
 static NativeStep g_mid(".mid", L"FST_MIDSCAN"), g_chart(".chart", L"FST_CHARTSCAN");
 
-// The self-check's progress is kept in FST.midcheck next to the dll, so it carries over
+// The self-check's progress is kept in FST.midcheck in FST's folder, so it carries over
 // between game sessions: once kMidCheck charts of a type have matched with this FST
 // version, later sessions (and small F9 rescans) skip straight to the native path. After
 // that, one chart in kMidSpotCheck is still compared. A failure resets that count to 0.

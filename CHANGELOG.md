@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.0
+
+- **A highway layout for each lobby size.** F8 now sets the layout for songs with as many players as
+  the one you're in, so songs with 2, 3 and 4 players each keep their own. The layout you had
+  is used for all three until you change one.
+- **FST's files have their own folder.** `FST.log`, `FST.status`, `FST.midcheck` and `FST.plays` are
+  now in a folder named `FST` next to the dll, and the ones already there are moved into it the
+  first time the game starts. `FST.ini` stays next to the dll.
+
 ## v2.3.0
 
 - **The play history has every missed note.** The game's results only say how many notes you missed

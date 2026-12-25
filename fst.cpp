@@ -52,7 +52,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "2.3.0";
+static const char* kVersion = "2.4.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6169-final GameAssembly.dll
@@ -1112,21 +1112,39 @@ static void enable_long_paths() {
     else logf("long paths: Windows' \"Enable Win32 long paths\" setting is off, so songs with paths of 260+ characters still won't load");
 }
 
+// ---------------------------------------------------------------- FST's own files
+// FST.ini stays next to the dll, where people look for settings. Everything else FST writes
+// goes in a folder of its own there, FST. Up to v2.3.0 those files were next to the dll too:
+// they are moved in (see also take_in_old_plays). If the folder can't be made, they stay there.
+static void open_files(HINSTANCE inst) {
+    wchar_t dll[MAX_PATH];
+    DWORD len = GetModuleFileNameW(inst, dll, MAX_PATH);
+    if (!len || len >= MAX_PATH) return;
+    std::wstring game(dll, len);
+    game.resize(game.rfind(L'\\') + 1);
+    std::wstring own = game + L"FST";
+    CreateDirectoryW(own.c_str(), nullptr);
+    DWORD a = GetFileAttributesW(own.c_str());
+    own = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? own + L'\\' : game;
+
+    auto set = [](wchar_t (&to)[MAX_PATH], const std::wstring& p) { if (p.size() < MAX_PATH) wcscpy_s(to, p.c_str()); };
+    set(g_iniPath, game + L"FST.ini");
+    // A file still next to the dll is the newer one: an FST from before the folder has run since.
+    auto mine = [&](const wchar_t* name, DWORD replace) {
+        if (own != game) MoveFileExW((game + name).c_str(), (own + name).c_str(), replace);
+        return own + name;
+    };
+    std::wstring log = mine(L"FST.log", MOVEFILE_REPLACE_EXISTING);
+    set(g_statusPath, mine(L"FST.status", MOVEFILE_REPLACE_EXISTING));
+    set(g_midCheckPath, mine(L"FST.midcheck", MOVEFILE_REPLACE_EXISTING));
+    set(g_playsPath, mine(L"FST.plays", 0));  // never over plays already there
+    g_log = _wfsopen(log.c_str(), L"w", _SH_DENYNO);  // readable while the game runs
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(inst, path, MAX_PATH);
-        if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"FST.log");
-        g_log = _wfsopen(path, L"w", _SH_DENYNO);  // readable while the game runs
-        wcscpy_s(g_statusPath, path);
-        if (wchar_t* slash = wcsrchr(g_statusPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_statusPath), L"FST.status");
-        wcscpy_s(g_iniPath, g_statusPath);
-        if (wchar_t* slash = wcsrchr(g_iniPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_iniPath), L"FST.ini");
-        wcscpy_s(g_midCheckPath, g_statusPath);
-        if (wchar_t* slash = wcsrchr(g_midCheckPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_midCheckPath), L"FST.midcheck");
-        wcscpy_s(g_playsPath, g_statusPath);
-        if (wchar_t* slash = wcsrchr(g_playsPath, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_playsPath), L"FST.plays");
+        open_files(inst);
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
         enable_long_paths();

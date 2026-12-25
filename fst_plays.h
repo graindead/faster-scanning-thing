@@ -5,7 +5,7 @@
 // ---------------------------------------------------------------- history of plays
 // After every song the game writes its results (score, notes hit in each section and so on) to
 // scorestats.json, over the last ones. A thread of FST's own looks at that file's size and time
-// once a second and copies each new one to the end of FST.plays, next to the dll, one play to a
+// once a second and copies each new one to the end of FST.plays, in FST's folder, one play to a
 // line, so Truss (or anything else) can read the plays it wasn't open for.
 // The game's file is only read, and only once it has stopped changing.
 // Those results only count misses by section, so FST adds which notes they were: the game marks
@@ -178,6 +178,25 @@ static std::string one_line(std::string_view json) {
     return out;
 }
 
+// Plays an older FST kept next to the dll after this one had started a history in its own folder
+// (someone went back a version for a while) are added to the end of that history.
+static void take_in_old_plays() {
+    std::wstring old(g_iniPath);
+    old.resize(old.rfind(L'\\') + 1);
+    old += L"FST.plays";
+    if (old == g_playsPath) return;
+    // Renamed first, so they can't be added twice if the old file can't be deleted.
+    std::wstring part = std::wstring(g_playsPath) + L".old";
+    MoveFileExW(old.c_str(), part.c_str(), 0);
+    std::string more, all;
+    if (!read_whole(part.c_str(), kPlaysMax * 8, more)) return;
+    if (!more.empty() && more.back() != '\n') more += '\n';
+    if (read_whole(g_playsPath, kPlaysMax * 8, all) && !all.empty() && all.back() != '\n') more.insert(0, "\n");
+    if (!write_whole(g_playsPath, FILE_APPEND_DATA, OPEN_ALWAYS, more)) return;
+    DeleteFileW(part.c_str());
+    logf("play history: added the plays an older FST kept next to the dll");
+}
+
 // The last play in the history, which is made ready to add to: not too long, and ending on a
 // line of its own (Windows may have stopped in the middle of one).
 static std::string open_plays() {
@@ -206,7 +225,7 @@ static std::string open_plays() {
 // Where the game keeps its results: PlayerData next to the game when it's there, else the
 // game's folder in Documents.
 static std::wstring results_path() {
-    std::wstring dir(g_playsPath);
+    std::wstring dir(g_iniPath);  // next to the dll
     dir.resize(dir.rfind(L'\\') + 1);
     auto folder = [](const std::wstring& p) { DWORD a = GetFileAttributesW(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); };
     if (folder(dir + L"PlayerData")) return dir + L"PlayerData\\scorestats.json";
@@ -218,6 +237,7 @@ static std::wstring results_path() {
 
 static DWORD WINAPI plays_thread(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    take_in_old_plays();
     std::string last = without_missed(open_plays());
     logf("play history ready (FST.plays)");
     WIN32_FILE_ATTRIBUTE_DATA before = {}, done = {};

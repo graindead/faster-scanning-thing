@@ -58,12 +58,13 @@ PC is busy with something else, such as a stream, so a full scan takes longer th
 2. Put it in your Clone Hero folder, next to `Clone Hero.exe`.
 3. Start Clone Hero.
 
-FST writes `FST.log` next to the dll, listing what it switched on and how long each full scan
-took, `FST.status` (see [Rescanning from Truss](#rescanning-from-truss)), `FST.midcheck`
-(see [How it works](#how-it-works)), `FST.plays` (see [Play history](#play-history)) and, once
-you've pressed F8 in an online song, `FST.ini` (see [Highway layouts](#highway-layouts)). To
-uninstall, delete `winhttp.dll` (and `FST.log`, `FST.status`, `FST.midcheck`, `FST.plays` and
-`FST.ini`).
+FST keeps its files in a folder named `FST`, next to the dll: `FST.log`, listing what it switched
+on and how long each full scan took, `FST.status` (see
+[Rescanning from Truss](#rescanning-from-truss)), `FST.midcheck` (see
+[How it works](#how-it-works)) and `FST.plays` (see [Play history](#play-history)). Files that
+v2.3.0 and older left next to the dll are moved there. Once you've pressed F8 in an online song
+there's also `FST.ini`, next to the dll (see [Highway layouts](#highway-layouts)). To uninstall,
+delete `winhttp.dll` (and the `FST` folder and `FST.ini`).
 
 The dll isn't code-signed, and a couple of antivirus engines flag it on VirusTotal (2 of 69 for
 v1.4.0), most likely because it's an unsigned dll that patches a game in memory, which is also
@@ -123,8 +124,9 @@ For anyone writing such a program:
   running with FST; `SetEvent` on it asks for one rescan. It's only visible to programs in your
   own Windows session, and there's no network port. Close the handle afterwards, or the event
   outlives the game.
-- **Hearing back.** FST rewrites `FST.status` next to the dll (in Clone Hero's folder) whenever
-  a rescan starts, finishes or is turned down, whether it was asked for or F9 was pressed:
+- **Hearing back.** FST rewrites `FST\FST.status` in Clone Hero's folder (up to v2.3.0,
+  `FST.status` next to the dll) whenever a rescan starts, finishes or is turned down, whether it was
+  asked for or F9 was pressed:
 
   ```json
   {"state": "done", "reason": "", "seconds": 3.1, "at": "2026-12-05T05:03:58.260Z", "source": "request", "version": "1.7.0"}
@@ -149,9 +151,9 @@ Press F8 during an online song to switch between the game's layout and these:
 | 3 | your highway in the middle, one on each side |
 | 4 | your highway in the middle, two on one side (left or right; stacked or in a row) and one on the other |
 
-Your highway looks exactly as it does in single player, and the others are smaller. The choice is
-kept in `FST.ini` and used for every lobby size. Songs with several players on one PC, and songs
-you only watch, keep the game's layout.
+Your highway looks exactly as it does in single player, and the others are smaller. FST
+remembers one choice for 2 players, one for 3 and one for 4 (in `FST.ini`), and switches to it when a
+song starts. Songs with several players on one PC, and songs you only watch, keep the game's layout.
 
 The layouts have been tested with simulated lobbies, not yet in a real one.
 
@@ -159,7 +161,7 @@ The layouts have been tested with simulated lobbies, not yet in a real one.
 
 After each song, Clone Hero writes its results to `scorestats.json`: your score, how many notes
 you hit in each section and so on. It only ever holds the last song. FST copies each one to
-`FST.plays`, next to the dll, one play to a line, and Truss adds them to Missed notes the next
+`FST.plays`, in its `FST` folder, one play to a line, and Truss adds them to Missed notes the next
 time it's open.
 
 The game's results only count your misses by section. FST adds which notes they were: when the game

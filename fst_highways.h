@@ -12,7 +12,7 @@
 // highway) and are drawn smaller in the room left beside it. Only what is drawn changes.
 // This is for online play: with several players on this PC (or none, when spectating) there is no
 // main highway, so those songs always look as the game draws them.
-// F8 during a song switches; FST.ini keeps the choice.
+// F8 during a song switches; FST.ini keeps a choice for each number of players.
 static constexpr uintptr_t RVA_PlayerCameraUpdate = 0x29b150;  // void (PlayerCamera*, MI*)
 static const uint8_t kPlayerCameraUpdatePrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x50};  // push rbx; sub rsp, 0x50
 static constexpr uintptr_t RVA_CameraSetRect = 0x2873180;      // void (Camera*, Rect*, MI*)
@@ -42,7 +42,8 @@ static GetIntFn game_ScreenWidth, game_ScreenHeight;
 enum HighwayLayout { kLayoutGame = 0, kLayoutCenterPairLeft, kLayoutCenterPairRight, kLayoutRowPairLeft, kLayoutRowPairRight, kLayoutCount };
 static const char* const kLayoutNames[kLayoutCount] = {"default", "full-size center, pair left", "full-size center, pair right",
                                                        "single row, pair left", "single row, pair right"};
-static int g_layout = kLayoutGame;
+static int g_layouts[5];             // the choice for a song with 2, 3 or 4 players
+static int g_layout = kLayoutGame;  // the one for the song being played
 static bool g_f8Down;
 static wchar_t g_iniPath[MAX_PATH];
 
@@ -67,27 +68,45 @@ static const Slot kSlots4[kLayoutCount - 1][3] = {
 // the upper one of a stacked pair goes higher.
 static constexpr float kVersusStackBottom = 0.42f;
 
-static void load_layout() {
-    int v = (int)GetPrivateProfileIntW(L"highways", L"layout", kLayoutGame, g_iniPath);
-    g_layout = v >= 0 && v < kLayoutCount ? v : kLayoutGame;
+// layout2, layout3 and layout4 in FST.ini. Up to v2.3.0 there was one choice for all, "layout",
+// which still counts for the sizes without one of their own.
+static void load_layouts() {
+    auto read = [](const wchar_t* key, int none) {
+        int v = (int)GetPrivateProfileIntW(L"highways", key, none, g_iniPath);
+        return v >= 0 && v < kLayoutCount ? v : none;
+    };
+    int all = read(L"layout", kLayoutGame);
+    g_layouts[2] = read(L"layout2", all);
+    g_layouts[3] = read(L"layout3", all);
+    g_layouts[4] = read(L"layout4", all);
+}
+
+static std::string layouts_text() {
+    std::string s;
+    for (int n = 2; n <= 4; n++) s += (n > 2 ? "; " : "") + std::to_string(n) + " players: " + kLayoutNames[g_layouts[n]];
+    return s;
 }
 
 static bool pair_on_right(int layout) { return layout == kLayoutCenterPairRight || layout == kLayoutRowPairRight; }
 
 // In a song for two only the side matters: F8 goes default, left, right. With two others the layouts are
-// all the same, so it only goes between one of them (the one used last) and the default. Both keep to the
-// kind of layout used last (full-size center or single row) for when there are more players again.
+// all the same, so it only goes between one of them (the one used last) and the default. The choice is
+// kept for songs with this many players; when someone leaves, it is still the one the song started with.
 static void next_layout(int players, int others) {
-    static int lastCustom = kLayoutCenterPairLeft;
-    if (g_layout != kLayoutGame) lastCustom = g_layout;
+    if (players < 2 || players > 4) return;
+    static int lastCustom[5] = {kLayoutCenterPairLeft, kLayoutCenterPairLeft, kLayoutCenterPairLeft, kLayoutCenterPairLeft, kLayoutCenterPairLeft};
+    int &now = g_layouts[players], &last = lastCustom[players];
+    if (now != kLayoutGame) last = now;
     if (players == 2) {
-        if (g_layout == kLayoutGame) g_layout = pair_on_right(lastCustom) ? lastCustom - 1 : lastCustom;
-        else g_layout = pair_on_right(g_layout) ? kLayoutGame : g_layout + 1;
-    } else if (others < 3) g_layout = g_layout == kLayoutGame ? lastCustom : kLayoutGame;
-    else g_layout = (g_layout + 1) % kLayoutCount;
-    const wchar_t value[2] = {(wchar_t)(L'0' + g_layout), 0};
-    bool saved = WritePrivateProfileStringW(L"highways", L"layout", value, g_iniPath) != 0;
-    logf("F8: highway layout: %s%s", kLayoutNames[g_layout], saved ? "" : " (couldn't save it to FST.ini)");
+        if (now == kLayoutGame) now = pair_on_right(last) ? last - 1 : last;
+        else now = pair_on_right(now) ? kLayoutGame : now + 1;
+    } else if (others < 3) now = now == kLayoutGame ? last : kLayoutGame;
+    else now = (now + 1) % kLayoutCount;
+    g_layout = now;
+    const wchar_t key[] = {L'l', L'a', L'y', L'o', L'u', L't', (wchar_t)(L'0' + players), 0};
+    const wchar_t value[] = {(wchar_t)(L'0' + now), 0};
+    bool saved = WritePrivateProfileStringW(L"highways", key, value, g_iniPath) != 0;
+    logf("F8: highway layout for %d players: %s%s", players, kLayoutNames[now], saved ? "" : " (couldn't save it to FST.ini)");
 }
 
 static void poll_layout_key(bool usable, int players, int others) {
@@ -332,7 +351,10 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* globals = at<Il2CppObject*>(gm, kGmGlobals);
     bool versus = globals && at<int32_t>(globals, kGvGameMode) == kVersus;
     Seats seats;
-    if (players >= 2 && players <= 4) seats = find_seats(gm);
+    if (players >= 2 && players <= 4) {
+        seats = find_seats(gm);
+        g_layout = g_layouts[players];
+    }
     int local = seats.local;
     bool usable = local >= 0 && local < players;
     poll_layout_key(usable, players, seats.others);
@@ -404,7 +426,7 @@ static void highways_follow_lobby(bool online, Il2CppObject* menu) {
     }
     write_code(up, online ? g_cameraPatch : kPlayerCameraUpdatePrologue, len);
     g_cameraHooked = online;
-    logf(online ? "online: highway layouts on (now: %s)" : "offline: highway layouts off, camera code restored", kLayoutNames[g_layout]);
+    logf(online ? "online: highway layouts on (now: %s)" : "offline: highway layouts off, camera code restored", layouts_text().c_str());
 }
 
 static void install_highways(uint8_t*& nearMem) {
@@ -421,8 +443,8 @@ static void install_highways(uint8_t*& nearMem) {
     auto resolve = (void* (*)(const char*))GetProcAddress((HMODULE)g_base, "il2cpp_resolve_icall");
     unity_CameraSetDepth = resolve ? (decltype(unity_CameraSetDepth))resolve("UnityEngine.Camera::set_depth") : nullptr;
     if (!unity_CameraSetDepth) logf("camera depth function not found; highways may overlap in the game's order");
-    load_layout();
+    load_layouts();
     orig_PlayerCameraUpdate = (MenuUpdateFn)prepare_hook(nearMem, up, sizeof kPlayerCameraUpdatePrologue, (void*)hk_PlayerCameraUpdate, g_cameraPatch);
     g_cameraReady = true;
-    logf("highway layouts ready for online songs with 2 to 4 highways (F8; now: %s)", kLayoutNames[g_layout]);
+    logf("highway layouts ready for online songs with 2 to 4 highways (F8; now: %s)", layouts_text().c_str());
 }

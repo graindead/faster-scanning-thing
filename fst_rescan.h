@@ -205,7 +205,7 @@ static void sync_report_if_due() {
 // F9 press (the game thread never waits on anything). The request doesn't need
 // Clone Hero to be the focused window; every other F9 rule applies. If no menu
 // frame picks it up within 0.6 s (the game is in a song, say), it's refused.
-// FST.status (next to the dll) says how the last rescan went, for that program
+// FST.status (in FST's folder) says how the last rescan went, for that program
 // to read: {"state": "idle|scanning|done|refused", "reason", "seconds", "at",
 // "source": "f9|request", "version"}. Rewritten whole on each change.
 static wchar_t g_statusPath[MAX_PATH];
