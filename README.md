@@ -170,7 +170,12 @@ time it's open.
 The game's results only count your misses by section. FST adds which notes they were: when the game
 takes each player down after a song, FST reads the hit or missed mark the game keeps on every note,
 and puts the missed ones' positions in the chart (in ticks) at the end of that line, as
-`fst_missed`. Truss uses them for Weak spots. Nothing runs while you're playing.
+`fst_missed`. Truss uses them for Weak spots.
+
+In single player it also adds where you used Star Power (`sp`: the start and end of each activation,
+in ticks). The game only keeps how many there were, so FST notes each one as it happens. That's the
+one part of this that runs during a song: twice per activation, right after the game's own code. It
+only reads your place in the chart and never changes your input, timing or score.
 
 FST only reads the game's file, on a low-priority thread that looks once a second whether it has
 changed, and nothing leaves your computer. If the game closes right after a song, that play is

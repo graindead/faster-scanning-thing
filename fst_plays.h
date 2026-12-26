@@ -10,8 +10,8 @@
 // The game's file is only read, and only once it has stopped changing.
 // Those results only count misses by section, so FST adds which notes they were: the game marks
 // every note hit or missed, and when it takes a player down after a song, FST copies the missed
-// ones' places in the chart (see "missed notes" below). That is the one part that hooks the game;
-// on a build it doesn't know, plays are kept without it.
+// ones' places in the chart (see "missed notes" below), and where Star Power was used (see
+// "Star Power"). Those two parts hook the game; on a build it doesn't know, plays are kept without.
 // FST_PLAYS=0 turns all of this off.
 static wchar_t g_playsPath[MAX_PATH];
 static constexpr size_t kResultsMax = 4 << 20;     // a results file is a few KB
@@ -19,7 +19,7 @@ static constexpr size_t kPlaysMax = 8 << 20;       // over this when the game st
 
 // ---- missed notes
 // void BasePlayer.OnDestroy(): Unity calls it once for each player when the song's scene goes
-// away, before the results are shown. Nothing here runs while a song is played.
+// away, before the results are shown.
 static constexpr uintptr_t RVA_PlayerOnDestroy = 0x2e8290;
 static const uint8_t kPlayerOnDestroyPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};  // push rbx; sub rsp, 0x20
 static constexpr size_t kBpNotes = 0x140;                                                // BasePlayer: List<Note>, cleared in OnDestroy
@@ -29,8 +29,72 @@ static constexpr uint16_t kNoteHit = 1, kNoteMissed = 2;
 static constexpr uintptr_t kNotesMax = 200000;
 static const char kMissedKey[] = ",\"fst_missed\":";
 
+// ---- Star Power
+// Single player only: online, and with more than one player, nothing is noted. The hit engine's
+// "Star Power on" and "Star Power off" run while a song is played, a few times each; after the
+// game's own code, FST reads the engine's place in the chart. It never writes to the engine.
+static constexpr uintptr_t RVA_SpOn = 0x2130ab0, RVA_SpOff = 0x21308d0;
+static const uint8_t kSpPrologue[6] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};  // push rbx; sub rsp, 0x20 (both)
+static constexpr size_t kBpEngine = 0x120;                                   // BasePlayer: its engine
+static constexpr size_t kEngineSpActive = 0x42, kEngineTick = 0x108, kEngineSpCount = 0xb4;
+static constexpr size_t kSpMax = 256;
+struct SpLog { void* engine; uint32_t count; int64_t tick[kSpMax][2]; };  // {on, off}; off -1: still on
+static std::mutex g_spLock;
+static SpLog g_sp;  // of the last engine that used it
+static MenuUpdateFn orig_SpOn, orig_SpOff;
+
+static void note_sp_on(Il2CppObject* engine) noexcept {
+    if (online_client()) return;
+    std::lock_guard<std::mutex> lk(g_spLock);
+    // Another player's, or this one's first: a new run.
+    if (g_sp.engine != engine || at<int32_t>(engine, kEngineSpCount) == 1) g_sp.engine = engine, g_sp.count = 0;
+    if (g_sp.count >= kSpMax) return;
+    g_sp.tick[g_sp.count][0] = at<int64_t>(engine, kEngineTick);
+    g_sp.tick[g_sp.count++][1] = -1;
+}
+
+static void note_sp_off(Il2CppObject* engine) noexcept {
+    std::lock_guard<std::mutex> lk(g_spLock);
+    if (g_sp.engine == engine && g_sp.count && g_sp.tick[g_sp.count - 1][1] < 0) g_sp.tick[g_sp.count - 1][1] = at<int64_t>(engine, kEngineTick);
+}
+
+static void hk_SpOn(Il2CppObject* engine, void* mi) {
+    orig_SpOn(engine, mi);
+    note_sp_on(engine);
+}
+
+static void hk_SpOff(Il2CppObject* engine, void* mi) {
+    bool was = at<uint8_t>(engine, kEngineSpActive) != 0;
+    orig_SpOff(engine, mi);
+    if (was) note_sp_off(engine);
+}
+
+// The player's activations, then forgotten; false when they aren't all known. One still on when
+// the song ends is played out by the game first, so its end can be past the last note.
+static bool take_sp(Il2CppObject* player, std::vector<std::pair<int64_t, int64_t>>& out) {
+    Il2CppObject* engine = at<Il2CppObject*>(player, kBpEngine);
+    std::lock_guard<std::mutex> lk(g_spLock);
+    bool own = engine && g_sp.engine == engine;
+    if (own)
+        for (uint32_t i = 0; i < g_sp.count; i++) out.emplace_back(g_sp.tick[i][0], g_sp.tick[i][1] < 0 ? at<int64_t>(engine, kEngineTick) : g_sp.tick[i][1]);
+    g_sp.engine = nullptr, g_sp.count = 0;
+    return engine && orig_SpOn && !online_client() && at<int32_t>(engine, kEngineSpCount) == (int32_t)out.size();
+}
+
+static void install_sp(uint8_t*& nearMem) {
+    uint8_t* on = (uint8_t*)(g_base + RVA_SpOn);
+    uint8_t* off = (uint8_t*)(g_base + RVA_SpOff);
+    if (memcmp(on, kSpPrologue, sizeof kSpPrologue) != 0 || memcmp(off, kSpPrologue, sizeof kSpPrologue) != 0) {
+        logf("play history: Star Power code is not what FST expects; plays are kept without their activations");
+        return;
+    }
+    orig_SpOff = (MenuUpdateFn)hook_prologue(nearMem, off, sizeof kSpPrologue, (void*)hk_SpOff);
+    orig_SpOn = (MenuUpdateFn)hook_prologue(nearMem, on, sizeof kSpPrologue, (void*)hk_SpOn);
+    logf("play history: Star Power activations ready");
+}
+
 // One player's song: how many notes were hit, out of how many, and the ticks of the missed ones.
-struct Missed { uint32_t notes = 0, hit = 0; std::vector<int64_t> ticks; };
+struct Missed { uint32_t notes = 0, hit = 0; std::vector<int64_t> ticks; std::vector<std::pair<int64_t, int64_t>> sp; bool spKnown = false; };
 static std::mutex g_missedLock;
 static std::vector<Missed> g_missed;  // the players of the last song
 static ULONGLONG g_missedAt;
@@ -66,6 +130,7 @@ static bool read_missed(Il2CppObject* player, uint32_t& notes, uint32_t& hit, ui
 static void keep_missed(Il2CppObject* player) noexcept {
     try {
         Missed m;
+        m.spKnown = take_sp(player, m.sp);  // first, so none are left over for a later song
         uint32_t missed = 0, again = 0;
         if (!read_missed(player, m.notes, m.hit, missed, nullptr, 0) || !m.notes) return;
         m.ticks.resize(missed);
@@ -95,10 +160,12 @@ static void install_missed(uint8_t*& nearMem) {
     }
     orig_PlayerOnDestroy = (MenuUpdateFn)hook_prologue(nearMem, fn, sizeof kPlayerOnDestroyPrologue, (void*)hk_PlayerOnDestroy);
     logf("play history: missed notes ready");
+    install_sp(nearMem);
 }
 
 // The play with its missed notes added at the end, one entry for each player:
-//   ,"fst_missed":[{"notes":820,"hit":818,"ticks":[1920,2112]}]}
+//   ,"fst_missed":[{"notes":820,"hit":818,"ticks":[1920,2112],"sp":[[30720,36864]]}]}
+// "sp" is where Star Power was switched on and off, in chart ticks (single player only).
 // Whoever reads them matches an entry to a player by its two counts.
 static std::string with_missed(std::string line) {
     std::lock_guard<std::mutex> lk(g_missedLock);
@@ -113,7 +180,16 @@ static std::string with_missed(std::string line) {
             if (i) line += ',';
             line += std::to_string(m.ticks[i]);
         }
-        line += "]}";
+        line += ']';
+        if (m.spKnown && g_missed.size() == 1) {
+            line += ",\"sp\":[";
+            for (size_t i = 0; i < m.sp.size(); i++) {
+                if (i) line += ',';
+                line += '[' + std::to_string(m.sp[i].first) + ',' + std::to_string(m.sp[i].second) + ']';
+            }
+            line += ']';
+        }
+        line += '}';
         sep = ',';
     }
     line += "]}";

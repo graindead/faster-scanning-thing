@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.5.0
+
+- **Play history keeps when you used Star Power.** In single player, each play in `FST.plays` now has
+  the start and end of every activation, in chart ticks (`sp`). FST notes them during the song, and
+  only reads. Nothing is noted online.
+
 ## v2.4.1
 
 - **F9 shows a scan that's already running.** Without a song cache, the game scans on the title
