@@ -155,6 +155,16 @@ static void place_highway(Il2CppObject* camera, const Slot* slot) {
     game_CameraSetRect(camera, &r, nullptr);
 }
 
+// With the game's online setting for where your highway goes, a song starts by swapping it with the
+// one that's there: the two trade places on the screen and positions, and the game no longer places
+// their cameras (kPcReleased). So FST puts those back in their columns when its layout is turned off.
+static void place_in_column(Il2CppObject* camera, int pos, int players) {
+    float width = (float)game_ScreenWidth(nullptr), height = (float)game_ScreenHeight(nullptr);
+    if (width <= 0 || height <= 0) return;
+    UnityRect r{(float)pos / players, 0, 1.0f / players, width / height / (16.0f / 9.0f)};
+    game_CameraSetRect(camera, &r, nullptr);
+}
+
 // Highway cameras draw in order of depth. Yours is raised a little so it draws over the others.
 static Il2CppObject* g_raisedCamera;
 static float g_raisedFrom;
@@ -344,8 +354,7 @@ static void note_resting_place(Il2CppObject* playerCamera) {
 static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     Il2CppObject* bp = at<Il2CppObject*>(self, kPcPlayer);
     Il2CppObject* gm = unity_alive(bp) ? at<Il2CppObject*>(bp, kBpGameManager) : nullptr;
-    // kPcReleased: the game has stopped placing this camera itself
-    if (!unity_alive(gm) || at<uint8_t>(self, kPcReleased)) { orig_PlayerCameraUpdate(self, mi); return; }
+    if (!unity_alive(gm)) { orig_PlayerCameraUpdate(self, mi); return; }
     int players = at<int32_t>(gm, kGmPlayerCount);
     int pos = at<int32_t>(bp, kBpVisualIndex);
     Il2CppObject* globals = at<Il2CppObject*>(gm, kGmGlobals);
@@ -371,12 +380,14 @@ static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
     } else if (!ours && pos >= 0 && pos < 4 && placed[pos] == self) {
         put<uint8_t>(self, kPcMoving, 1);  // same count as before, but the game has to place it again
     }
+    bool leftLayout = !ours && pos >= 0 && pos < 4 && placed[pos] == self;
     if (pos >= 0 && pos < 4) placed[pos] = ours ? self : nullptr;
     bool moving = at<uint8_t>(self, kPcMoving) != 0;
     orig_PlayerCameraUpdate(self, mi);
     if (moving && !at<uint8_t>(self, kPcMoving) && players >= 2 && players <= 4) note_resting_place(self);
     Il2CppObject* camera = at<Il2CppObject*>(self, kPcCamera);
     if (!unity_alive(camera)) return;
+    if (leftLayout && at<uint8_t>(self, kPcReleased) && pos < players) place_in_column(camera, pos, players);
     raise_highway(camera, ours && pos == local);
     // The others fill the layout's places in the game's order, so when someone leaves the rest
     // re-form. A last one stays on the side it was on, unless the song started with two players.

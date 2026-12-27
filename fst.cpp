@@ -52,7 +52,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "2.5.0";
+static const char* kVersion = "2.6.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6169-final GameAssembly.dll
@@ -709,6 +709,7 @@ static void background_frame_cap() {
 }
 
 static void highways_follow_lobby(bool online, Il2CppObject* menu);  // fst_highways.h
+static void server_list_mouse(Il2CppObject* menu);                   // fst_serverlist.h
 
 static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     ULONGLONG now = GetTickCount64();
@@ -757,6 +758,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     snap_expire();
     highways_follow_lobby(online_client() != nullptr, self);
     background_frame_cap();
+    server_list_mouse(self);
 }
 
 #include "fst_native.h"
@@ -817,6 +819,7 @@ static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void*
 
 #include "fst_highways.h"
 #include "fst_plays.h"
+#include "fst_serverlist.h"
 
 // ---------------------------------------------------------------- init
 static DWORD WINAPI init_thread(void*) {

@@ -27,6 +27,9 @@ static constexpr size_t kNoteTick = 0x40, kNoteKind = 0x7c, kNoteState = 0x84;  
 static constexpr uint32_t kNoteChild = 4;                                                // a chord's further notes
 static constexpr uint16_t kNoteHit = 1, kNoteMissed = 2;
 static constexpr uintptr_t kNotesMax = 200000;
+// Set as a note is hit: Star Power counted for it only because it was hit early or late, or was lost
+// that close to its end.
+static constexpr uint16_t kNoteSqueezedIn = 0x10, kNoteSqueezedOut = 0x20;
 static const char kMissedKey[] = ",\"fst_missed\":";
 
 // ---- Star Power
@@ -94,15 +97,19 @@ static void install_sp(uint8_t*& nearMem) {
 }
 
 // One player's song: how many notes were hit, out of how many, and the ticks of the missed ones.
-struct Missed { uint32_t notes = 0, hit = 0; std::vector<int64_t> ticks; std::vector<std::pair<int64_t, int64_t>> sp; bool spKnown = false; };
+struct Missed { uint32_t notes = 0, hit = 0; std::vector<int64_t> ticks; std::vector<int64_t> squeezedIn, squeezedOut; std::vector<std::pair<int64_t, int64_t>> sp; bool spKnown = false; };
 static std::mutex g_missedLock;
 static std::vector<Missed> g_missed;  // the players of the last song
 static ULONGLONG g_missedAt;
 static MenuUpdateFn orig_PlayerOnDestroy;
 
-// Counts the notes, and copies the missed ones' ticks where there is room. False: not as expected.
-static bool read_missed(Il2CppObject* player, uint32_t& notes, uint32_t& hit, uint32_t& missed, int64_t* ticks, size_t room) {
-    notes = hit = missed = 0;
+// The ticks of some of the notes: how many there are, and the ones there was room for.
+struct Picked { uint16_t state; int64_t* ticks; uint32_t room, count; };
+
+// Counts the notes, and copies the ticks of those in each state asked for. False: not as expected.
+static bool read_notes(Il2CppObject* player, uint32_t& notes, uint32_t& hit, Picked (&picked)[3]) {
+    notes = hit = 0;
+    for (Picked& p : picked) p.count = 0;
     __try {
         Il2CppObject* list = at<Il2CppObject*>(player, kBpNotes);
         Il2CppArray* all = list ? at<Il2CppArray*>(list, 0x10) : nullptr;
@@ -113,10 +120,11 @@ static bool read_missed(Il2CppObject* player, uint32_t& notes, uint32_t& hit, ui
             if (!note[i] || (at<uint32_t>(note[i], kNoteKind) & kNoteChild)) continue;
             notes++;
             uint16_t state = at<uint16_t>(note[i], kNoteState);
-            if (state & kNoteHit) hit++;
-            else if (state & kNoteMissed) {
-                if (missed < room) ticks[missed] = at<int64_t>(note[i], kNoteTick);
-                missed++;
+            if (state & kNoteHit) hit++, state &= ~kNoteMissed;
+            for (Picked& p : picked) {
+                if (!(state & p.state)) continue;
+                if (p.count < p.room) p.ticks[p.count] = at<int64_t>(note[i], kNoteTick);
+                p.count++;
             }
         }
         return true;
@@ -131,10 +139,16 @@ static void keep_missed(Il2CppObject* player) noexcept {
     try {
         Missed m;
         m.spKnown = take_sp(player, m.sp);  // first, so none are left over for a later song
-        uint32_t missed = 0, again = 0;
-        if (!read_missed(player, m.notes, m.hit, missed, nullptr, 0) || !m.notes) return;
-        m.ticks.resize(missed);
-        if (!read_missed(player, m.notes, m.hit, again, m.ticks.data(), missed) || again != missed) return;
+        std::vector<int64_t>* into[3] = {&m.ticks, &m.squeezedIn, &m.squeezedOut};
+        Picked picked[3] = {{kNoteMissed}, {kNoteSqueezedIn}, {kNoteSqueezedOut}};
+        if (!read_notes(player, m.notes, m.hit, picked) || !m.notes) return;
+        for (int i = 0; i < 3; i++) {
+            into[i]->resize(picked[i].count);
+            picked[i].ticks = into[i]->data(), picked[i].room = picked[i].count;
+        }
+        if (!read_notes(player, m.notes, m.hit, picked)) return;
+        for (const Picked& p : picked)
+            if (p.count != p.room) return;
         std::lock_guard<std::mutex> lk(g_missedLock);
         // A song's players go together; older ones are from a song that was left early.
         ULONGLONG now = GetTickCount64();
@@ -163,9 +177,19 @@ static void install_missed(uint8_t*& nearMem) {
     install_sp(nearMem);
 }
 
+static void add_ticks(std::string& line, const std::vector<int64_t>& ticks) {
+    for (size_t i = 0; i < ticks.size(); i++) {
+        if (i) line += ',';
+        line += std::to_string(ticks[i]);
+    }
+    line += ']';
+}
+
 // The play with its missed notes added at the end, one entry for each player:
-//   ,"fst_missed":[{"notes":820,"hit":818,"ticks":[1920,2112],"sp":[[30720,36864]]}]}
-// "sp" is where Star Power was switched on and off, in chart ticks (single player only).
+//   ,"fst_missed":[{"notes":820,"hit":818,"ticks":[1920,2112],"sp":[[30720,36864]],
+//     "squeezed_in":[36960],"squeezed_out":[]}]}
+// Single player only: "sp" is where Star Power was switched on and off, in chart ticks, and the
+// squeezed ones are the notes the game marked so (see kNoteSqueezedIn).
 // Whoever reads them matches an entry to a player by its two counts.
 static std::string with_missed(std::string line) {
     std::lock_guard<std::mutex> lk(g_missedLock);
@@ -176,18 +200,17 @@ static std::string with_missed(std::string line) {
     for (const Missed& m : g_missed) {
         line += sep;
         line += "{\"notes\":" + std::to_string(m.notes) + ",\"hit\":" + std::to_string(m.hit) + ",\"ticks\":[";
-        for (size_t i = 0; i < m.ticks.size(); i++) {
-            if (i) line += ',';
-            line += std::to_string(m.ticks[i]);
-        }
-        line += ']';
+        add_ticks(line, m.ticks);
         if (m.spKnown && g_missed.size() == 1) {
             line += ",\"sp\":[";
             for (size_t i = 0; i < m.sp.size(); i++) {
                 if (i) line += ',';
                 line += '[' + std::to_string(m.sp[i].first) + ',' + std::to_string(m.sp[i].second) + ']';
             }
-            line += ']';
+            line += "],\"squeezed_in\":[";
+            add_ticks(line, m.squeezedIn);
+            line += ",\"squeezed_out\":[";
+            add_ticks(line, m.squeezedOut);
         }
         line += '}';
         sep = ',';

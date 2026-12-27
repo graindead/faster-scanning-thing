@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.6.0
+
+- **The mouse works in the online server browser.** The wheel scrolls the list, pointing at a server
+  highlights it, and clicking it joins, the same as pressing green. A click right after the list
+  changes under the mouse is ignored. A new Refresh button in the heading row does what yellow does,
+  and the two headings that wrongly said "Mode" now say "Server" and "Joinable".
+  `mouse=0` under `[serverlist]` in `FST.ini` turns it off.
+- **The server browser sorts by several columns at once.** Click joinable and then players, say, for
+  the fullest servers you can join. A second click on a heading turns its order around, a third takes
+  it out, and the sorting now stays after a refresh.
+- **Online highway layouts now include your own highway.** With the game's online setting for where
+  your highway goes, the game trades its place with another player's as the song starts, and FST
+  then left both where they were. The layouts, the score box and the multiplier ring's angle now
+  work for those two as well.
+- **Play history keeps your squeezes.** In single player, each play in `FST.plays` now has the notes
+  that got Star Power only because you hit them early or late (`squeezed_in`), and the ones that
+  just lost it (`squeezed_out`), read once as the song ends.
+
 ## v2.5.0
 
 - **Play history keeps when you used Star Power.** In single player, each play in `FST.plays` now has

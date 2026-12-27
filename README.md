@@ -24,6 +24,8 @@ What it changes:
   frames.
 - In online songs with 2 to 4 players, F8 keeps your highway in the middle at its single-player
   size, with the others smaller beside it (see [Highway layouts](#highway-layouts)).
+- The mouse works in the online server list: scroll, point and click to join (see
+  [Mouse in the server browser](#mouse-in-the-server-browser)).
 - While the game is in the background, it's capped at 60 fps.
 - The results of every song you play are kept, so Truss can show where you miss notes even in
   songs you played while it was closed (see [Play history](#play-history)).
@@ -160,6 +162,29 @@ song starts. Songs with several players on one PC, and songs you only watch, kee
 
 The layouts have been tested with simulated lobbies, not yet in a real one.
 
+## Mouse in the server browser
+
+In the online server list, the mouse wheel scrolls, pointing at a server highlights it, and clicking
+it does the same as pressing green. A click within 0.3 seconds of the list changing under the mouse is
+ignored, so you don't join a different server than the one you aimed at. The guitar, controller and
+keyboard work as before.
+
+The heading row also gets a Refresh button, which does the same as pressing yellow, and two headings
+that wrongly said "Mode" now say "Server" and "Joinable".
+
+Clicking the headings sorts by several columns at once: the one clicked first decides, and the next
+ones order the servers that are equal in it. Joinable and then players, for example, puts the servers
+you can join on top, the fullest first. A second click on a heading turns its order around and a third
+takes it out. The sorting stays when you refresh or come back to the list, until you close the game.
+The blue fret still sorts by one column at a time.
+
+To turn it off, add this to `FST.ini` (next to the dll; make the file if there isn't one):
+
+```ini
+[serverlist]
+mouse=0
+```
+
 ## Play history
 
 After each song, Clone Hero writes its results to `scorestats.json`: your score, how many notes
@@ -175,7 +200,9 @@ and puts the missed ones' positions in the chart (in ticks) at the end of that l
 In single player it also adds where you used Star Power (`sp`: the start and end of each activation,
 in ticks). The game only keeps how many there were, so FST notes each one as it happens. That's the
 one part of this that runs during a song: twice per activation, right after the game's own code. It
-only reads your place in the chart and never changes your input, timing or score.
+only reads your place in the chart and never changes your input, timing or score. The notes the game
+marked as squeezed are added too, read after the song like the missed ones: `squeezed_in` got Star
+Power only because they were hit early or late, `squeezed_out` lost it within 70 ms of its end.
 
 FST only reads the game's file, on a low-priority thread that looks once a second whether it has
 changed, and nothing leaves your computer. If the game closes right after a song, that play is
@@ -396,12 +423,13 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does. Six parts
+  bytes it expects to find there, and a comment on what the original code does. Seven parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
   song-list upload), `fst_native.h` (native MD5 and the native chart step), `fst_names.h`
   (repeated names in the song cache), `fst_highways.h`
-  (highway layouts for online songs, F8) and `fst_plays.h` (the play history)
+  (highway layouts for online songs, F8), `fst_plays.h` (the play history) and
+  `fst_serverlist.h` (the mouse in the server browser)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)
