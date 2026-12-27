@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Settings in `FST.ini`.** The background frame cap, the play history and long path support can be
+  turned off there, under `[options]`: `background_cap=0`, `play_history=0`, `long_paths=0`. Truss can
+  switch them too, under Settings > FST. They're all on by default, and keeping the background frame
+  cap on is recommended.
+- **Escape pauses a song**, the same as Start. `escape_pause=0` under `[options]` turns it off.
+- **The mouse in the game's menus (experimental, off by default).** Point to highlight, click for
+  green, right-click for red, and scroll with the wheel. In the settings, one click flips a checkbox,
+  dropdowns open a list and sliders can be dragged. `menu_mouse=1` under `[options]` turns it on.
+
 ## v2.6.0
 
 - **The mouse works in the online server browser.** The wheel scrolls the list, pointing at a server

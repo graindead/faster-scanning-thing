@@ -12,7 +12,7 @@
 // every note hit or missed, and when it takes a player down after a song, FST copies the missed
 // ones' places in the chart (see "missed notes" below), and where Star Power was used (see
 // "Star Power"). Those two parts hook the game; on a build it doesn't know, plays are kept without.
-// FST_PLAYS=0 turns all of this off.
+// play_history=0 in FST.ini (or FST_PLAYS=0) turns all of this off.
 static wchar_t g_playsPath[MAX_PATH];
 static constexpr size_t kResultsMax = 4 << 20;     // a results file is a few KB
 static constexpr size_t kPlaysMax = 8 << 20;       // over this when the game starts, the oldest half goes
@@ -164,9 +164,14 @@ static void hk_PlayerOnDestroy(Il2CppObject* self, void* mi) {
     orig_PlayerOnDestroy(self, mi);
 }
 
+// Asked by two threads as the game starts; the file could change in between, so only once.
+static bool plays_on() {
+    static const bool on = option_on(L"play_history", L"FST_PLAYS");
+    return on;
+}
+
 static void install_missed(uint8_t*& nearMem) {
-    wchar_t v[4];
-    if (GetEnvironmentVariableW(L"FST_PLAYS", v, 4) && v[0] == L'0') return;
+    if (!plays_on()) return;
     uint8_t* fn = (uint8_t*)(g_base + RVA_PlayerOnDestroy);
     if (memcmp(fn, kPlayerOnDestroyPrologue, sizeof kPlayerOnDestroyPrologue) != 0) {
         logf("play history: player code is not what FST expects; plays are kept without their missed notes");
@@ -376,7 +381,6 @@ static DWORD WINAPI plays_thread(void*) {
 }
 
 static void start_plays() {
-    wchar_t v[4];
-    if (GetEnvironmentVariableW(L"FST_PLAYS", v, 4) && v[0] == L'0') { logf("play history: off (FST_PLAYS=0)"); return; }
+    if (!plays_on()) { logf("play history: off"); return; }
     if (HANDLE t = CreateThread(nullptr, 0, plays_thread, nullptr, 0, nullptr)) CloseHandle(t);
 }

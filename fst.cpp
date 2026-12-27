@@ -645,6 +645,17 @@ template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b
     return g_sendHooks[I].orig(self, msg, a, b, c, d);
 }
 
+// ---------------------------------------------------------------- on/off switches
+// Under [options] in FST.ini, 1 or 0. They are read as the game starts.
+// The environment variables from before still turn theirs off too.
+static wchar_t g_iniPath[MAX_PATH];
+
+static bool option_on(const wchar_t* key, const wchar_t* env, bool unless_set = true) {
+    wchar_t v[4];
+    if (env && GetEnvironmentVariableW(env, v, 4) && v[0] == L'0') return false;
+    return GetPrivateProfileIntW(L"options", key, unless_set, g_iniPath) != 0;
+}
+
 // ---------------------------------------------------------------- background frame cap
 // The game's frame-rate setup (GlobalVariables method at RVA 0x3a1340) sets
 // vSyncCount from the vsync setting OR its argument; with vsync on it sets
@@ -655,7 +666,7 @@ template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b
 // and a menu is up (the pause menu included), FST turns vsync off and caps
 // targetFrameRate at 60 fps (or the monitor's refresh rate if lower). On return it re-runs the
 // game's own setup with the same argument the game used, restoring its state.
-// FST_BACKGROUND_FPS=<n> picks another cap; 0 turns this off.
+// FST_BACKGROUND_FPS=<n> picks another cap; 0, or background_cap=0 in FST.ini, turns this off.
 static constexpr uintptr_t RVA_ApplyFrameRate = 0x1191b0;     // void (GlobalVariables*, bool forceVsync, MI*)
 static constexpr uintptr_t RVA_SetVSyncCount = 0x2883b60;     // void (int, MI*)
 static constexpr uintptr_t RVA_GetVSyncCount = 0x2883af0;     // int (MI*)
@@ -673,7 +684,9 @@ static bool g_bgSavedVsync = false;
 static int background_fps() {
     if (g_bgFps >= 0) return g_bgFps;
     wchar_t v[16];
-    if (GetEnvironmentVariableW(L"FST_BACKGROUND_FPS", v, 16)) {
+    if (!option_on(L"background_cap", nullptr)) {
+        g_bgFps = 0;
+    } else if (GetEnvironmentVariableW(L"FST_BACKGROUND_FPS", v, 16)) {
         g_bgFps = std::max(0, _wtoi(v));
     } else {
         // 60, or the monitor's refresh rate if that's lower: smooth enough for window capture
@@ -710,6 +723,7 @@ static void background_frame_cap() {
 
 static void highways_follow_lobby(bool online, Il2CppObject* menu);  // fst_highways.h
 static void server_list_mouse(Il2CppObject* menu);                   // fst_serverlist.h
+static void menu_mouse(Il2CppObject* menu);                          // fst_menumouse.h
 
 static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     ULONGLONG now = GetTickCount64();
@@ -759,6 +773,7 @@ static void hk_MenuUpdate(Il2CppObject* self, void* mi) {
     highways_follow_lobby(online_client() != nullptr, self);
     background_frame_cap();
     server_list_mouse(self);
+    menu_mouse(self);
 }
 
 #include "fst_native.h"
@@ -820,6 +835,8 @@ static void* hook_prologue(uint8_t*& nearMem, uint8_t* target, size_t len, void*
 #include "fst_highways.h"
 #include "fst_plays.h"
 #include "fst_serverlist.h"
+#include "fst_menumouse.h"
+#include "fst_escape.h"
 
 // ---------------------------------------------------------------- init
 static DWORD WINAPI init_thread(void*) {
@@ -1027,6 +1044,7 @@ static DWORD WINAPI init_thread(void*) {
         game_GetGameObject = (ObjFn)(g_base + RVA_ComponentGetGameObject);
         game_ActiveInHierarchy = (BoolGetFn)(g_base + RVA_GameObjectActiveInHierarchy);
         orig_MenuUpdate = (MenuUpdateFn)hook_prologue(nearMem, gvu, sizeof kMenuUpdatePrologue, (void*)hk_MenuUpdate);
+        hook_escape(nearMem);
         logf("F9 rescan hotkey ready");
         if (HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, L"Local\\FST.Rescan")) {
             if (GetLastError() == ERROR_ALREADY_EXISTS) logf("another program already made Local\\FST.Rescan (a second Clone Hero with FST?); requests may go to either");
@@ -1106,10 +1124,9 @@ static DWORD WINAPI init_thread(void*) {
 // (BitField at +0x03, bit 7: IsLongPathAwareProcess); FST sets it when it loads, before the
 // game touches any song files. It only has an effect when Windows' own "Enable Win32 long
 // paths" setting is on (LongPathsEnabled); FST doesn't change that setting.
-// FST_LONGPATHS=0 turns this off.
+// long_paths=0 in FST.ini (or FST_LONGPATHS=0) turns this off.
 static void enable_long_paths() {
-    wchar_t v[4];
-    if (GetEnvironmentVariableW(L"FST_LONGPATHS", v, 4) && v[0] == L'0') { logf("long paths: off (FST_LONGPATHS=0)"); return; }
+    if (!option_on(L"long_paths", L"FST_LONGPATHS")) { logf("long paths: off"); return; }
     auto* peb = (uint8_t*)__readgsqword(0x60);
     peb[3] |= 0x80;
     auto enabled = (BOOLEAN (NTAPI*)())GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAreLongPathsEnabled");

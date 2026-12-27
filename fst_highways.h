@@ -45,7 +45,6 @@ static const char* const kLayoutNames[kLayoutCount] = {"default", "full-size cen
 static int g_layouts[5];             // the choice for a song with 2, 3 or 4 players
 static int g_layout = kLayoutGame;  // the one for the song being played
 static bool g_f8Down;
-static wchar_t g_iniPath[MAX_PATH];
 
 // Where a highway goes: middle (0..1 across), bottom (0..1 of the normal height), size (1 = a two-player highway).
 struct Slot { float cx, bottom, size; };

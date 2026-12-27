@@ -185,6 +185,20 @@ To turn it off, add this to `FST.ini` (next to the dll; make the file if there i
 mouse=0
 ```
 
+## Mouse in the menus (experimental)
+
+Off by default; `menu_mouse=1` in [Settings](#settings) turns it on. Pointing at a row highlights it,
+clicking does what green does, right-clicking what red does, and the wheel moves through the menu or
+scrolls it. In the game's settings one click flips a checkbox, a dropdown opens a list to choose from
+and sliders can be dragged. Clicking a player's bar at the bottom opens their profile. The guitar,
+controller and keyboard work as before.
+
+## Escape to pause
+
+Escape pauses a song, exactly as Start does: FST calls the game's own pause for the first player on
+this PC. Online that means the song keeps going behind the pause menu, as it does with Start. It only
+pauses; it doesn't resume.
+
 ## Play history
 
 After each song, Clone Hero writes its results to `scorestats.json`: your score, how many notes
@@ -207,7 +221,7 @@ Power only because they were hit early or late, `squeezed_out` lost it within 70
 FST only reads the game's file, on a low-priority thread that looks once a second whether it has
 changed, and nothing leaves your computer. If the game closes right after a song, that play is
 added the next time it starts. When `FST.plays` is over 8 MB (roughly 1,500 plays) as the game
-starts, the oldest half is dropped. `FST_PLAYS=0` turns this off.
+starts, the oldest half is dropped. To turn it off, see [Settings](#settings).
 
 ## Sending your song list online
 
@@ -227,7 +241,8 @@ doesn't wait for vsync.
 
 FST caps the game at 60 fps while it isn't the active window (menus, song select and the pause
 menu, which is where you end up after alt-tabbing out of a song). When you switch back, it
-restores the game's own frame settings. Nothing is saved to your settings.
+restores the game's own frame settings. Nothing is saved to your settings. Keeping this on is
+recommended; it can be turned off in [Settings](#settings).
 
 ## Long paths
 
@@ -244,12 +259,33 @@ it "Enable Win32 long paths"). FST doesn't change that setting. `FST.log` says `
 when it works, or that the setting is off.
 
 This is the one thing in FST that changes the scan's results: those songs are added to the song
-cache like any other. Every other song stays the same. `FST_LONGPATHS=0` turns it off.
+cache like any other. Every other song stays the same. To turn it off, see [Settings](#settings).
 
 ## Settings
 
-Everything is on by default. To change something, set one of these environment variables before
-starting the game:
+Everything but the mouse in the menus is on by default. These can be changed in `FST.ini` (next to
+the dll; make the file if there isn't one), or in Truss under Settings > FST. They apply the next
+time the game starts:
+
+```ini
+[options]
+background_cap=0
+play_history=0
+long_paths=0
+escape_pause=0
+menu_mouse=1
+```
+
+| Setting | What it does |
+|---|---|
+| `background_cap` | the [frame cap in the background](#frame-cap-in-the-background). Keeping it on is recommended: without it the game can run uncapped behind other windows and keep your GPU busy |
+| `play_history` | the [play history](#play-history), which Truss's Missed notes, Weak spots and squeeze marks use |
+| `long_paths` | [long path](#long-paths) support |
+| `escape_pause` | [Escape to pause](#escape-to-pause) |
+| `menu_mouse` | the [mouse in the menus](#mouse-in-the-menus-experimental); experimental, off unless set to `1` |
+
+The rest are environment variables, set before starting the game. `0` in the last three does the same
+as the settings above:
 
 | Variable | Default | What it does |
 |---|---|---|
