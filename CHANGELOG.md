@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.7.0
 
 - **Settings in `FST.ini`.** The background frame cap, the play history and long path support can be
   turned off there, under `[options]`: `background_cap=0`, `play_history=0`, `long_paths=0`. Truss can
