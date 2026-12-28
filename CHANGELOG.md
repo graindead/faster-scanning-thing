@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.7.1
 
 - **Joinable always comes first when the server browser sorts by several columns.** With joinable and
   players on, the joinable servers are on top, the fullest first, whichever was clicked first.
