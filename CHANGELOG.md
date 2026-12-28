@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Joinable always comes first when the server browser sorts by several columns.** With joinable and
+  players on, the joinable servers are on top, the fullest first, whichever was clicked first.
+
 ## v2.7.0
 
 - **Settings in `FST.ini`.** The background frame cap, the play history and long path support can be

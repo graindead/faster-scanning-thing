@@ -173,9 +173,10 @@ The heading row also gets a Refresh button, which does the same as pressing yell
 that wrongly said "Mode" now say "Server" and "Joinable".
 
 Clicking the headings sorts by several columns at once: the one clicked first decides, and the next
-ones order the servers that are equal in it. Joinable and then players, for example, puts the servers
-you can join on top, the fullest first. A second click on a heading turns its order around and a third
-takes it out. The sorting stays when you refresh or come back to the list, until you close the game.
+ones order the servers that are equal in it. Joinable always comes before the others, whenever it's
+clicked: with joinable and players, the joinable servers are on top, the fullest first. A second
+click on a heading turns its order around and a third takes it out. The sorting stays when you refresh or
+come back to the list, until you close the game.
 The blue fret still sorts by one column at a time.
 
 To turn it off, add this to `FST.ini` (next to the dll; make the file if there isn't one):

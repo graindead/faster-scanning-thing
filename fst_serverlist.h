@@ -247,7 +247,8 @@ static void click_heading(int column) {
     auto k = std::find_if(g_sort.begin(), g_sort.end(), [&](const SortKey& s) { return s.column == column; });
     // The end people look for comes first: joinable servers, the most players
     const bool start = column == kByJoinable || column == kByPlayers || column == kBySpectators;
-    if (k == g_sort.end()) g_sort.push_back({column, start});
+    // Joinable goes in front of the others whenever it's added, so the other columns order the joinable servers
+    if (k == g_sort.end()) g_sort.insert(column == kByJoinable ? g_sort.begin() : g_sort.end(), {column, start});
     else if (k->descending == start) k->descending = !start;
     else g_sort.erase(k);
 }
