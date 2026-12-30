@@ -15,7 +15,8 @@ Clone Hero folder.
 What it changes:
 
 - Song scans take less time: with about 32,000 charts, the first full scan takes about a
-  minute, later full scans about 8 s and a rescan 1.6 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache
+  minute, later full scans about 4 s and a rescan 1.6 s (see [Speed](#speed); yours depend on your
+  library, CPU and drive). The song cache
   holds the same songs as without FST, minus the repeated names each rescan adds (see
   [How it works](#how-it-works)).
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
@@ -40,15 +41,15 @@ With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169:
 
 | | Time |
 |---|---|
-| First full scan | about 65 s |
-| Full scans after that | about 8 s |
+| First full scan | about 60 s |
+| Full scans after that | about 4 s |
 | F9 rescan | 1.6 s |
 | Loading the song cache when the game starts | 0.16 s |
 
-- **Full scan:** no song cache, from starting the game until the cache is written, with the song
-  files read from the drive. Most of that is Windows Defender checking each file as it's opened.
-  After the first one, FST only opens songs that are new or changed. About 4 s of each is the game
-  starting.
+- **Full scan:** no song cache, from the start of the scan until the cache is written; the game
+  starting up isn't counted. The first one is with the song files read from the drive, and most of it is
+  Windows Defender checking each file as it's opened. After that, FST only opens songs that are new or
+  changed; the time here is from right after a restart of the PC.
 - **F9 rescan:** with the song cache already there and nothing changed, from pressing F9 to the end
   of the scan. The first one with a new FST version takes about 4 s, for its self-checks.
 - **Loading the song cache:** part of every start of the game.

@@ -4,7 +4,7 @@
 
 - **Full scans after the first one don't read unchanged songs again.** FST remembers what it read from each
   `song.ini` and chart in `FST/FST.scanned`, and only opens files that are new or changed. With about
-  32,000 charts that took a full scan from about 65 s to 8 s, including the game's start. The first full
+  32,000 charts that took a full scan from about 60 s to 4 s. The first full
   scan with this version still reads everything. A few files are still read and compared every time, and
   `FST_REMEMBER=0` turns it off.
 - **Rescans that find nothing new are faster**, because the song cache isn't saved again when it would come
