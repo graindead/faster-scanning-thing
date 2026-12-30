@@ -12,7 +12,9 @@
 // every note hit or missed, and when it takes a player down after a song, FST copies the missed
 // ones' places in the chart (see "missed notes" below), and where Star Power was used (see
 // "Star Power"). Those two parts hook the game; on a build it doesn't know, plays are kept without.
-// play_history=0 in FST.ini (or FST_PLAYS=0) turns all of this off.
+// play_history=0 in FST.ini turns the history off: nothing is read or written then, though a song's
+// missed notes are still noted in memory, so it can be switched on in the middle of a song.
+// FST_PLAYS=0 leaves out all of this, the hooks too.
 static wchar_t g_playsPath[MAX_PATH];
 static constexpr size_t kResultsMax = 4 << 20;     // a results file is a few KB
 static constexpr size_t kPlaysMax = 8 << 20;       // over this when the game starts, the oldest half goes
@@ -164,14 +166,8 @@ static void hk_PlayerOnDestroy(Il2CppObject* self, void* mi) {
     orig_PlayerOnDestroy(self, mi);
 }
 
-// Asked by two threads as the game starts; the file could change in between, so only once.
-static bool plays_on() {
-    static const bool on = option_on(L"play_history", L"FST_PLAYS");
-    return on;
-}
-
 static void install_missed(uint8_t*& nearMem) {
-    if (!plays_on()) return;
+    if (g_playHistory.env_off()) return;
     uint8_t* fn = (uint8_t*)(g_base + RVA_PlayerOnDestroy);
     if (memcmp(fn, kPlayerOnDestroyPrologue, sizeof kPlayerOnDestroyPrologue) != 0) {
         logf("play history: player code is not what FST expects; plays are kept without their missed notes");
@@ -341,9 +337,8 @@ static std::wstring results_path() {
 
 static DWORD WINAPI plays_thread(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    take_in_old_plays();
-    std::string last = without_missed(open_plays());
-    logf("play history ready (FST.plays)");
+    bool open = false;
+    std::string last;
     WIN32_FILE_ATTRIBUTE_DATA before = {}, done = {};
     auto same = [](const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE_DATA& b) {
         return CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0 && a.nFileSizeLow == b.nFileSizeLow && a.nFileSizeHigh == b.nFileSizeHigh;
@@ -353,6 +348,21 @@ static DWORD WINAPI plays_thread(void*) {
     for (unsigned n = 0;; n++) {
         if (n % 60 == 0) results = results_path();  // the game makes its folders the first time it runs
         WIN32_FILE_ATTRIBUTE_DATA now = {};
+        if (!g_playHistory) {  // what is played now isn't kept later either
+            if (!results.empty() && GetFileAttributesExW(results.c_str(), GetFileExInfoStandard, &now)) done = before = now;
+            {
+                std::lock_guard<std::mutex> lk(g_missedLock);
+                g_missed.clear();
+            }
+            Sleep(1000);
+            continue;
+        }
+        if (!open) {
+            open = true;
+            take_in_old_plays();
+            last = without_missed(open_plays());
+            logf("play history ready (FST.plays)");
+        }
         if (!results.empty() && GetFileAttributesExW(results.c_str(), GetFileExInfoStandard, &now) && !same(now, done)) {
             std::string json, line;
             // The same as a second ago: the game has finished writing it.
@@ -381,6 +391,7 @@ static DWORD WINAPI plays_thread(void*) {
 }
 
 static void start_plays() {
-    if (!plays_on()) { logf("play history: off"); return; }
+    if (g_playHistory.env_off()) { logf("play history: off (FST_PLAYS=0)"); return; }
+    if (!g_playHistory) logf("play history: off");
     if (HANDLE t = CreateThread(nullptr, 0, plays_thread, nullptr, 0, nullptr)) CloseHandle(t);
 }

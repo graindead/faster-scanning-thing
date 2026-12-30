@@ -31,6 +31,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -52,7 +53,7 @@
 #include "midscan.h"
 #include "chartscan.h"
 
-static const char* kVersion = "2.7.1";
+static const char* kVersion = "2.8.0";
 
 // ---------------------------------------------------------------- build pin
 // Clone Hero v1.1.0.6169-final GameAssembly.dll
@@ -459,6 +460,7 @@ static int collect_paths(Il2CppArray* items, int32_t size, std::vector<std::u16s
 }
 
 #include "fst_names.h"
+#include "fst_samecache.h"
 
 static void hk_WriteCache(Il2CppObject* self, void* mi) {
     SnapBusy busy;
@@ -470,6 +472,15 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
     int32_t size = list ? at<int32_t>(list, 0x18) : 0;
     std::vector<std::u16string> paths;
     if (items && size > 0 && (uintptr_t)size <= items->max_length) drop_repeated_names(items, size);
+    bool wroteInis;
+    {
+        WriteHint* h = g_writeHint.load();
+        std::lock_guard<std::mutex> lk(g_writtenMu);
+        wroteInis = !h || !h->allButWritten || !h->written.empty() || !g_written.empty();  // no hint: not known
+    }
+    std::vector<uint8_t> was;
+    const SaveCache plan = same_plan(self, wroteInis, was);
+    if (plan == SaveCache::kSkip) { delete g_writeHint.exchange(nullptr); return; }
     if (items && size > 0 && (uintptr_t)size <= items->max_length && collect_paths(items, size, paths)) {
         ULONGLONG t0 = GetTickCount64();
         std::vector<WIN32_FILE_ATTRIBUTE_DATA> data(paths.size());
@@ -546,6 +557,7 @@ static void hk_WriteCache(Il2CppObject* self, void* mi) {
     t_attrs = attrs.empty() ? nullptr : &attrs;
     t_inWriteCache = true;
     orig_WriteCache(self, mi);
+    if (plan == SaveCache::kCompare) same_compare(self, was);
     logf("song cache write: attributes served %llu, asked the OS %llu",
          (unsigned long long)(g_attrHits - h0), (unsigned long long)(g_attrMiss - m0));
 }
@@ -646,15 +658,36 @@ template <int I> static void* hk_NetSend(void* self, void* msg, void* a, void* b
 }
 
 // ---------------------------------------------------------------- on/off switches
-// Under [options] in FST.ini, 1 or 0. They are read as the game starts.
-// The environment variables from before still turn theirs off too.
+// In FST.ini, 1 or 0. They are read as the game starts, and again whenever the file changes
+// (settings_thread), so each of them can be switched while the game runs.
+// The environment variables from before still turn theirs off too, for good.
 static wchar_t g_iniPath[MAX_PATH];
 
-static bool option_on(const wchar_t* key, const wchar_t* env, bool unless_set = true) {
-    wchar_t v[4];
-    if (env && GetEnvironmentVariableW(env, v, 4) && v[0] == L'0') return false;
-    return GetPrivateProfileIntW(L"options", key, unless_set, g_iniPath) != 0;
-}
+struct Option {
+    const wchar_t *section, *key, *env;
+    bool unless_set;
+    std::atomic<bool> on{false};
+
+    bool env_off() const {
+        wchar_t v[4];
+        return env && GetEnvironmentVariableW(env, v, 4) && v[0] == L'0';
+    }
+    // True when it wasn't so before.
+    bool read() {
+        const bool now = !env_off() && GetPrivateProfileIntW(section, key, unless_set, g_iniPath) != 0;
+        return on.exchange(now) != now;
+    }
+    explicit operator bool() const { return on.load(std::memory_order_relaxed); }
+};
+static Option g_listMouse{L"serverlist", L"mouse", nullptr, true};
+static Option g_menuMouse{L"options", L"menu_mouse", nullptr, false};
+static Option g_escapePause{L"options", L"escape_pause", nullptr, true};
+static Option g_playHistory{L"options", L"play_history", L"FST_PLAYS", true};
+static Option g_longPaths{L"options", L"long_paths", L"FST_LONGPATHS", true};
+static Option g_backgroundCap{L"options", L"background_cap", nullptr, true};
+static Option g_fastScans{L"options", L"fast_scans", nullptr, false};
+static bool fast_scans() { return bool(g_fastScans); }
+static Option* const kOptions[] = {&g_listMouse, &g_menuMouse, &g_escapePause, &g_playHistory, &g_longPaths, &g_backgroundCap, &g_fastScans};
 
 // ---------------------------------------------------------------- background frame cap
 // The game's frame-rate setup (GlobalVariables method at RVA 0x3a1340) sets
@@ -677,16 +710,14 @@ using GetIntFn = int32_t (*)(void*);
 static ApplyFrameRateFn game_ApplyFrameRate;
 static SetIntFn game_SetVSyncCount, game_SetTargetFrameRate;
 static GetIntFn game_GetVSyncCount;
-static int g_bgFps = -1;        // -1 = not worked out yet, 0 = off
+static int g_bgFps = -1;        // -1 = not worked out yet, 0 = off (FST_BACKGROUND_FPS=0)
 static bool g_bgCapped = false;
 static bool g_bgSavedVsync = false;
 
 static int background_fps() {
     if (g_bgFps >= 0) return g_bgFps;
     wchar_t v[16];
-    if (!option_on(L"background_cap", nullptr)) {
-        g_bgFps = 0;
-    } else if (GetEnvironmentVariableW(L"FST_BACKGROUND_FPS", v, 16)) {
+    if (GetEnvironmentVariableW(L"FST_BACKGROUND_FPS", v, 16)) {
         g_bgFps = std::max(0, _wtoi(v));
     } else {
         // 60, or the monitor's refresh rate if that's lower: smooth enough for window capture
@@ -699,9 +730,10 @@ static int background_fps() {
 }
 
 static void background_frame_cap() {
-    if (!game_ApplyFrameRate || background_fps() == 0) return;
-    bool active = window_is_ours();
-    if (!active) {
+    if (!game_ApplyFrameRate) return;
+    const bool cap = g_backgroundCap && background_fps() != 0;
+    if (!cap && !g_bgCapped) return;
+    if (cap && !window_is_ours()) {
         int v = game_GetVSyncCount(nullptr);
         if (!g_bgCapped || v > 0) {
             if (!g_bgCapped) g_bgSavedVsync = v > 0;
@@ -711,13 +743,13 @@ static void background_frame_cap() {
             g_bgCapped = true;
         }
         game_SetTargetFrameRate(g_bgFps, nullptr);
-    } else if (g_bgCapped) {
+    } else if (g_bgCapped) {  // active again, or the cap was just switched off
         g_bgCapped = false;
         void* cls = *(void**)(g_base + RVA_GlobalVariablesTypeInfo);
         void* statics = cls ? at<void*>(cls, 0xb8) : nullptr;
         Il2CppObject* gv = statics ? at<Il2CppObject*>(statics, 0x8) : nullptr;
         if (gv) game_ApplyFrameRate(gv, g_bgSavedVsync, nullptr);
-        logf("window active again: game's frame settings restored (vsync forced: %s)", g_bgSavedVsync ? "yes" : "no");
+        logf("background frame cap lifted: game's frame settings restored (vsync forced: %s)", g_bgSavedVsync ? "yes" : "no");
     }
 }
 
@@ -1125,13 +1157,20 @@ static DWORD WINAPI init_thread(void*) {
 // game touches any song files. It only has an effect when Windows' own "Enable Win32 long
 // paths" setting is on (LongPathsEnabled); FST doesn't change that setting.
 // long_paths=0 in FST.ini (or FST_LONGPATHS=0) turns this off.
-static void enable_long_paths() {
-    if (!option_on(L"long_paths", L"FST_LONGPATHS")) { logf("long paths: off"); return; }
+// Windows looks at it each time a file is opened, so it can be switched later too; songs already
+// left out for their path come in with the next scan.
+static void apply_long_paths() {
     auto* peb = (uint8_t*)__readgsqword(0x60);
+    if (!g_longPaths) { peb[3] &= 0x7f; logf("long paths: off"); return; }
     peb[3] |= 0x80;
     auto enabled = (BOOLEAN (NTAPI*)())GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAreLongPathsEnabled");
     if (enabled && enabled()) logf("long paths: on");
     else logf("long paths: Windows' \"Enable Win32 long paths\" setting is off, so songs with paths of 260+ characters still won't load");
+}
+
+static void enable_long_paths() {  // as the game starts
+    if (g_longPaths) apply_long_paths();
+    else logf("long paths: off");  // left as the game has it
 }
 
 // ---------------------------------------------------------------- FST's own files
@@ -1159,8 +1198,43 @@ static void open_files(HINSTANCE inst) {
     std::wstring log = mine(L"FST.log", MOVEFILE_REPLACE_EXISTING);
     set(g_statusPath, mine(L"FST.status", MOVEFILE_REPLACE_EXISTING));
     set(g_midCheckPath, mine(L"FST.midcheck", MOVEFILE_REPLACE_EXISTING));
+    set(g_memPath, own + L"FST.scanned");
     set(g_playsPath, mine(L"FST.plays", 0));  // never over plays already there
     g_log = _wfsopen(log.c_str(), L"w", _SH_DENYNO);  // readable while the game runs
+}
+
+// ---------------------------------------------------------------- settings changed while the game runs
+// Looks at FST.ini's time and size four times a second. A change counts once the file has been the
+// same for two looks in a row, so one that is still being written isn't read half done. While some other
+// program keeps it to itself, Windows would answer with the defaults, so FST waits until it can be read.
+static DWORD WINAPI settings_thread(void*) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    auto look = [] {
+        WIN32_FILE_ATTRIBUTE_DATA a = {};
+        if (!GetFileAttributesExW(g_iniPath, GetFileExInfoStandard, &a)) a = {};  // no file: everything at its default
+        return std::array<DWORD, 3>{a.ftLastWriteTime.dwLowDateTime, a.ftLastWriteTime.dwHighDateTime, a.nFileSizeLow};
+    };
+    auto readable = [] {
+        HANDLE h = CreateFileW(g_iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+        CloseHandle(h);
+        return true;
+    };
+    std::array<DWORD, 3> used = {~0u, ~0u, ~0u}, before = look();  // read once more at first: it may have changed since the game started
+    for (;;) {
+        Sleep(250);
+        const auto now = look();
+        const bool settled = now == before;
+        before = now;
+        if (!settled || now == used || !readable()) continue;
+        for (Option* o : kOptions)
+            if (o->read()) {
+                if (o == &g_longPaths) apply_long_paths();
+                else logf("FST.ini changed: %ls %s", o->key, *o ? "on" : "off");
+            }
+        g_layoutsRead = read_layouts();
+        if (readable() && look() == now) used = now;  // else once more
+    }
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
@@ -1169,10 +1243,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         open_files(inst);
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
+        for (Option* o : kOptions) o->read();
         enable_long_paths();
 #ifndef FST_ONLY_F9
         start_plays();
 #endif
+        if (HANDLE t = CreateThread(nullptr, 0, settings_thread, nullptr, 0, nullptr)) CloseHandle(t);
         if (HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;

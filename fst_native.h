@@ -83,8 +83,10 @@ static constexpr uintptr_t RVA_ChartStepInit1 = 0x3f1b9b7;     // the step's met
 static constexpr uintptr_t RVA_ChartStepInit2 = 0x3f1b9b8;     // has run (and resolved the slots above)
 static constexpr int kMidCheck = 200;
 // SongEntry fields
-static constexpr size_t kSeTracks = 0x20, kSeFolder = 0x30, kSeChecksum = 0x38, kSeScores = 0x60, kSeLyrics = 0x90,
+static constexpr size_t kSeTracks = 0x20, kSeFolder = 0x30, kSeChecksum = 0x38, kSeChecksumText = 0x48, kSeScores = 0x60, kSeLyrics = 0x90,
                         kSeForcePro = 0x92, kSeForceFive = 0x93, kSeIsEnc = 0xb2, kSeIsSng = 0xb3;
+static constexpr size_t kScoresChecksum = 0x10;  // the song's scores hold a copy of its checksum
+static std::atomic<bool> g_memSumsOff{false};
 // SongScanner lists
 static constexpr size_t kScVocalsWarn = 0x38, kScDuplicates = 0x68, kScNoInstruments = 0x70;
 
@@ -126,15 +128,15 @@ static std::mutex g_midCheckMu;
 
 // The folder walk's self-check (see hk_EnumerateFiles3) is kept there too: 1 once a
 // walk of the Songs folders has matched the game's own walk with this FST version.
-static std::atomic<int> g_walkSaved{-1};
+static std::atomic<int> g_walkSaved{-1}, g_sameSaved{-1};  // and the unchanged song cache's (fst_samecache.h)
 
 static void mid_check_save() {
     if (!g_midCheckPath[0] || g_mid.checkAll || g_chart.checkAll) return;
     std::lock_guard<std::mutex> lk(g_midCheckMu);
-    int m = std::min(g_mid.checked.load(), kMidCheck), c = std::min(g_chart.checked.load(), kMidCheck), w = g_walkPassed.load();
-    bool sameM = g_mid.saved.exchange(m) == m, sameC = g_chart.saved.exchange(c) == c, sameW = g_walkSaved.exchange(w) == w;
-    if (sameM && sameC && sameW) return;
-    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d .chart self-check %d folder walk %d\n", kVersion, m, c, w); fclose(f); }
+    int m = std::min(g_mid.checked.load(), kMidCheck), c = std::min(g_chart.checked.load(), kMidCheck), w = g_walkPassed.load(), s = g_samePassed.load();
+    bool sameM = g_mid.saved.exchange(m) == m, sameC = g_chart.saved.exchange(c) == c, sameW = g_walkSaved.exchange(w) == w, sameS = g_sameSaved.exchange(s) == s;
+    if (sameM && sameC && sameW && sameS) return;
+    if (FILE* f = _wfopen(g_midCheckPath, L"w")) { fprintf(f, "FST %s .mid self-check %d .chart self-check %d folder walk %d song cache %d\n", kVersion, m, c, w, s); fclose(f); }
 }
 
 static void mid_check_load() {
@@ -144,13 +146,14 @@ static void mid_check_load() {
     char line[256] = {};
     bool read = fgets(line, sizeof line, f) != nullptr;
     fclose(f);
-    // "FST <version> .mid self-check <n> .chart self-check <n> folder walk <0|1>"
+    // "FST <version> .mid self-check <n> .chart self-check <n> folder walk <0|1> song cache <0|1>"
     std::string prefix = std::string("FST ") + kVersion + " ";
-    int m = 0, c = 0, w = 0;
+    int m = 0, c = 0, w = 0, s = 0;
     bool ok = read && std::string_view(line).substr(0, prefix.size()) == prefix &&
-              sscanf(line + prefix.size(), ".mid self-check %d .chart self-check %d folder walk %d", &m, &c, &w) >= 2 && m >= 0 && c >= 0;
+              sscanf(line + prefix.size(), ".mid self-check %d .chart self-check %d folder walk %d song cache %d", &m, &c, &w, &s) >= 2 && m >= 0 && c >= 0;
     if (!ok) return;
     g_walkPassed = w == 1; g_walkSaved = w == 1;
+    g_samePassed = s == 1; g_sameSaved = s == 1;
     if (w == 1) logf("folder walk: self-check already passed with this version (FST.midcheck)");
     for (auto* k : {&g_mid, &g_chart}) {
         int n = std::min(k == &g_mid ? m : c, kMidCheck);
@@ -192,20 +195,22 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
     if (k.envOff || k.off.load(std::memory_order_relaxed)) return orig_ChartStep(scanner, song, mi);
     Il2CppString* path = game_GetChartPath(song, nullptr);
     if (!path || (!isMid && !ends_with_ci(path, u".chart"))) return orig_ChartStep(scanner, song, mi);
+    Prefetch* const ahead = t_inScanLoop ? g_pf.load(std::memory_order_acquire) : nullptr;
+    const MemRec* mem = ahead && !g_memSumsOff ? pf_mem_chart(ahead, path, isMid) : nullptr;  // an earlier scan's answer: the chart isn't opened
     BytesTuple bt{};
-    BytesTuple* got = game_FileCacheGet(&bt, path, nullptr);  // the same cached bytes the game's step reads
-    if (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length) return orig_ChartStep(scanner, song, mi);
-    const uint8_t* bytes = (const uint8_t*)got->arr + kArrayData;
-    size_t nBytes = (size_t)got->count;
+    BytesTuple* got = mem ? nullptr : game_FileCacheGet(&bt, path, nullptr);  // the same cached bytes the game's step reads
+    if (!mem && (!got || !got->arr || got->count <= 0 || (uintptr_t)got->count > got->arr->max_length)) return orig_ChartStep(scanner, song, mi);
+    const uint8_t* bytes = mem ? nullptr : (const uint8_t*)got->arr + kArrayData;
+    size_t nBytes = mem ? 0 : (size_t)got->count;
     // The read-ahead workers have usually read this chart already: use their answer when it is
     // for these exact bytes (the chart just served to the game), else read it here.
     PfFile* pre = t_lastChart.get();
-    bool usePre = pre && pre->scanned && pre->mid == isMid && pre->data.size() == nBytes && memcmp(pre->data.data(), bytes, nBytes) == 0;
-    if (!usePre) {
+    bool usePre = !mem && pre && pre->scanned && pre->mid == isMid && pre->data.size() == nBytes && memcmp(pre->data.data(), bytes, nBytes) == 0;
+    if (!usePre && !mem) {
         // .mid charts reach the file cache through a pooled read FST doesn't serve; the
         // read-ahead copy of the same path still has the answer and the MD5.
         if (Prefetch* pf = g_pf.load(std::memory_order_acquire); pf && t_inScanLoop) {
-            if (auto f = pf_take(pf, path); f && f->scanned && f->mid == isMid && f->data.size() == nBytes &&
+            if (auto f = pf_take(pf, path); f && f->scanned && !f->remembered && f->mid == isMid && f->data.size() == nBytes &&
                                              memcmp(f->data.data(), bytes, nBytes) == 0) {
                 t_lastChart = std::move(f);  // also lets the MD5 below reuse its digest
                 pre = t_lastChart.get();
@@ -213,7 +218,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
             }
         }
     }
-    midscan::Result r = usePre ? pre->scan : isMid ? midscan::scan(bytes, nBytes) : chartscan::scan(bytes, nBytes);
+    midscan::Result r = mem ? mem_answer(*mem) : usePre ? pre->scan : isMid ? midscan::scan(bytes, nBytes) : chartscan::scan(bytes, nBytes);
     if (usePre) k.pre++;
     if (!r.ok || (r.hasVocals && !r.vocalsClean && !r.vocalsWarn)) { k.unsure++; return orig_ChartStep(scanner, song, mi); }
     uint64_t tracks = midscan::tracks_available(r, at<uint8_t>(song, kSeForcePro) != 0, at<uint8_t>(song, kSeForceFive) != 0);
@@ -229,9 +234,11 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         uint64_t gameTracks = at<uint64_t>(song, kSeTracks);
         bool gameLyrics = at<uint8_t>(song, kSeLyrics) != 0;
         bool warned = list_size(at<Il2CppObject*>(scanner, kScVocalsWarn)) != warn0;
-        if (gameTracks != tracks || gameLyrics != r.lyrics || warned != r.vocalsWarn || (tracks == 0 && res)) {
+        const bool sumWrong = mem && res && memcmp((uint8_t*)song + kSeChecksum, mem->md5, 16) != 0;
+        if (sumWrong || gameTracks != tracks || gameLyrics != r.lyrics || warned != r.vocalsWarn || (tracks == 0 && res)) {
             if (!k.off.exchange(true)) {
                 k.checked = 0; mid_check_save();
+                if (mem) g_memBad = true;
                 logf("native %s step self-check FAILED: game tracks %016llx lyrics %d warned %d result %d, FST %016llx lyrics %d; the game handles %s charts itself from now on",
                      k.name, (unsigned long long)gameTracks, gameLyrics, warned, res, (unsigned long long)tracks, r.lyrics, k.name);
             }
@@ -259,11 +266,23 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         return false;
     }
     bool ok;
-    {
+    if (mem) {  // what ComputeChecksum does with the chart's MD5
+        Il2CppObject* scores = at<Il2CppObject*>(song, kSeScores);
+        std::copy_n(mem->md5, 16, (uint8_t*)song + kSeChecksum);
+        std::copy_n(mem->md5, 16, (uint8_t*)scores + kScoresChecksum);
+        *(void**)((uint8_t*)song + kSeChecksumText) = nullptr;
+        ahead->memCharts++;
+        ok = true;
+    } else {
         struct Guard { ~Guard() { t_sameAsPre = nullptr; t_samePre = nullptr; } } guard;
         t_sameAsPre = usePre ? got->arr : nullptr;
         t_samePre = usePre ? pre : nullptr;
         ok = game_ComputeChecksum(song, false, nullptr);
+        if (ok && usePre && !g_memSumsOff &&
+            (memcmp((uint8_t*)song + kSeChecksum, pre->md5, 16) != 0 || memcmp((uint8_t*)at<Il2CppObject*>(song, kSeScores) + kScoresChecksum, pre->md5, 16) != 0)) {
+            g_memSumsOff = true;
+            logf("remembered files: the game keeps checksums differently; charts are read as before");
+        }
     }
     int allowDup = allow_duplicates();
     if (allowDup < 0) { logf("native chart step: duplicate setting unreadable; off"); g_mid.off = true; g_chart.off = true; return ok; }
@@ -294,6 +313,7 @@ static void hk_ScanLoop(Il2CppObject* self, void* mi) {
     uint64_t sl0 = g_snapListHits;
     uint64_t n0[2] = {g_mid.native, g_chart.native}, ga0[2] = {g_mid.game, g_chart.game}, u0[2] = {g_mid.unsure, g_chart.unsure}, d0[2] = {g_mid.dup, g_chart.dup}, w0[2] = {g_mid.warned, g_chart.warned}, pa0[2] = {g_mid.pre, g_chart.pre};
     t_inScanLoop = true;
+    same_loop();
     orig_ScanLoop(self, mi);
     if (orig_ChartStep) mid_check_save();
     if (orig_ChartStep) {

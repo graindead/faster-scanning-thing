@@ -48,11 +48,14 @@ static void* (*p_class_from_name)(void* image, const char* ns, const char* name)
 static void* g_byteClass;
 static void* g_stringClass;
 
+#include "fst_remember.h"
+
 struct PfFile {
     int idx = 0;
     bool chart = false;
     bool mid = false;       // notes.mid (else notes.chart)
     bool scanned = false;   // scan holds midscan/chartscan's answer for data
+    bool remembered = false;  // data is what fst_remember.h keeps of the file
     std::vector<uint8_t> data;
     uint8_t md5[16];
     midscan::Result scan;
@@ -64,6 +67,10 @@ struct PfSlot {
     bool listed = false;                          // `names` was filled from the snapshot
     std::vector<std::u16string> names;            // listed: the files to read; else (once done) all files, in the OS's order
     std::vector<std::pair<std::u16string, std::unique_ptr<PfFile>>> files;  // lower-case name -> what was read
+    struct Mem { const MemRec* rec; bool served; };
+    std::vector<Mem> mem;                         // files that needn't be read (fixed once the workers start, but for `served`)
+    struct Learn { uint64_t key; WIN32_FILE_ATTRIBUTE_DATA data; const MemRec* expect; };
+    std::vector<Learn> learn;                     // for each of `names` (listed): to remember it, or to check what is remembered
 };
 struct Prefetch {
     std::vector<std::u16string> folders;
@@ -72,6 +79,10 @@ struct Prefetch {
     std::mutex mu;
     std::condition_variable cv;      // workers: there may be a folder to read
     std::condition_variable cvDone;  // the scan: the folder it is waiting for has been read
+    std::unique_ptr<MemStore> mem;   // what earlier scans read
+    std::vector<MemNew> learned;     // and what this one did
+    size_t remembered = 0, checked = 0;
+    uint64_t memText = 0, memCharts = 0;
     std::vector<std::vector<uint8_t>> spare;  // used chart buffers, for the workers to fill again
     size_t bytes = 0;
     int consumer = -1;   // highest folder index the game has asked about
@@ -83,6 +94,7 @@ struct Prefetch {
     int active = 0;      // workers reading a folder now
     int allowed = 2;     // how many may (pf_pace)
     int mostActive = 0;
+    bool fast = false;   // fast_scans
     ULONGLONG pacedAt = 0, cpuIdle = 0, cpuAll = 0;  // for pf_pace
     double busySum = 0; int busyCount = 0;
     bool stop = false;
@@ -167,6 +179,17 @@ static std::unique_ptr<PfFile> pf_read(const std::u16string& folder, const std::
     return f;
 }
 
+// A file that has just been read: remembers it, or compares it with what was remembered.
+static void pf_learn(const PfSlot::Learn& l, const PfFile& f, std::vector<MemNew>& learned) {
+    MemNew n;
+    bool made = mem_make(n, l.key, !f.chart ? kMemIni : f.mid ? kMemMid : kMemChart, l.data, f.data, f.chart ? f.md5 : nullptr, f.chart ? &f.scan : nullptr);
+    if (!l.expect) { if (made) learned.push_back(std::move(n)); return; }
+    if (f.data.size() != l.data.nFileSizeLow) return;  // changed since the scan listed it
+    const MemRec& e = *l.expect;
+    bool same = made && e.kind == n.rec.kind && e.flags == n.rec.flags && e.len == n.rec.len && memcmp(e.md5, n.rec.md5, 16) == 0 && memcmp(e.diffs, n.rec.diffs, 16) == 0;
+    if (!same && !g_memBad.exchange(true)) logf("remembered files: one wasn't as remembered; every file is read from now on");
+}
+
 // Lists a folder the snapshot doesn't have. False if the listing was cut short.
 static bool pf_list(const std::u16string& folder, std::vector<std::u16string>& names) {
     std::u16string pattern = folder + u"\\*";
@@ -185,6 +208,8 @@ static bool pf_list(const std::u16string& folder, std::vector<std::u16string>& n
 // isn't in memory makes the virus scanner check it, which keeps about one core busy per worker, at
 // the scanner's own priority: a thread per core would leave nothing for other programs (a stream,
 // say). So the number of workers follows how busy the PC is, whoever is using it. Call with p->mu held.
+// fast_scans=1 in FST.ini turns the limit off: up to 16 workers read all the time.
+static bool fast_scans();
 static constexpr double kBusyMore = 0.40, kBusyLess = 0.50;
 static void pf_pace(Prefetch* p) {
     ULONGLONG now = GetTickCount64();
@@ -197,7 +222,8 @@ static void pf_pace(Prefetch* p) {
         double busy = 1.0 - std::min(1.0, (double)(idle - p->cpuIdle) / (double)(all - p->cpuAll));
         p->busySum += busy;
         p->busyCount++;
-        if (busy > kBusyLess) p->allowed = std::max(1, busy > 0.7 ? p->allowed / 2 : p->allowed - 1);
+        if (p->fast) {}
+        else if (busy > kBusyLess) p->allowed = std::max(1, busy > 0.7 ? p->allowed / 2 : p->allowed - 1);
         else if (busy < kBusyMore && p->allowed < (int)p->ths.size() && p->active + 1 >= p->allowed) { p->allowed++; p->cv.notify_one(); }
     }
     p->pacedAt = now;
@@ -231,15 +257,19 @@ static void pf_worker(Prefetch* p) {
         PfSlot& slot = p->slots[i];
         std::vector<std::u16string> listing;
         std::vector<std::pair<std::u16string, std::unique_ptr<PfFile>>> files;
+        std::vector<MemNew> learned;
         bool listed = slot.listed;
         size_t bytes = 0;
         if (listed || (!ends_with_i(folder, u".sng") && !ends_with_i(folder, u".srb"))) {
             bool whole = listed || pf_list(folder, listing);
-            for (const std::u16string& name : listed ? slot.names : listing) {
+            const std::vector<std::u16string>& names = listed ? slot.names : listing;
+            for (size_t j = 0; j < names.size(); j++) {
+                const std::u16string& name = names[j];
                 std::u16string key = pf_key(name.data(), name.size());
                 if (!pf_wanted_name(key)) continue;
                 if (auto f = pf_read(folder, name, key, i, std::move(buf))) {
                     bytes += f->data.size();
+                    if (j < slot.learn.size()) pf_learn(slot.learn[j], *f, learned);
                     files.emplace_back(std::move(key), std::move(f));
                 }
             }
@@ -249,6 +279,7 @@ static void pf_worker(Prefetch* p) {
         {
             std::lock_guard<std::mutex> lk(p->mu);
             p->active--;
+            std::move(learned.begin(), learned.end(), std::back_inserter(p->learned));
             if (!listed) slot.names = std::move(listing);
             if (i >= p->consumer - 2) { slot.files = std::move(files); p->bytes += bytes; slot.state = PfSlot::kDone; }
             else slot.state = PfSlot::kPassed;
@@ -273,6 +304,37 @@ static bool pf_reached(Prefetch* p, int i) {
     return true;
 }
 
+static const char16_t* const kMemNames[] = {u"song.ini", u"notes.mid", u"notes.chart"};  // by MemRec::kind
+
+// song.ini or the start of a .chart, from memory; once, since the game may write to song.ini and read it again.
+static std::unique_ptr<PfFile> pf_from_mem(const MemStore& m, PfSlot& slot, std::u16string_view name, int i) {
+    for (PfSlot::Mem& e : slot.mem) {
+        if (e.served || e.rec->kind == kMemMid || name != kMemNames[e.rec->kind]) continue;
+        e.served = true;
+        auto f = std::make_unique<PfFile>();
+        f->idx = i;
+        f->remembered = true;
+        f->chart = e.rec->kind == kMemChart;
+        f->data.assign(m.text.data() + e.rec->at, m.text.data() + e.rec->at + e.rec->len);
+        return f;
+    }
+    return nullptr;
+}
+
+// What is remembered of this chart, if it needn't be read.
+static const MemRec* pf_mem_chart(Prefetch* p, Il2CppString* path, bool mid) {
+    if (!p->mem || g_memBad) return nullptr;
+    static thread_local std::u16string key;
+    pf_key_into(key, path->chars, (size_t)path->length);
+    size_t slash = key.rfind(u'\\');
+    if (slash == std::u16string::npos) return nullptr;
+    auto it = p->index.find(key.substr(0, slash));
+    if (it == p->index.end()) return nullptr;
+    for (const PfSlot::Mem& e : p->slots[it->second].mem)
+        if (e.rec->kind == (mid ? kMemMid : kMemChart) && key.compare(slash + 1, std::u16string::npos, kMemNames[e.rec->kind]) == 0) return e.rec;
+    return nullptr;
+}
+
 // Hand out a prefetched file once (removes it). Only the scan's thread calls this.
 static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
     if (!path || path->length <= 0) return nullptr;
@@ -289,6 +351,8 @@ static std::unique_ptr<PfFile> pf_take(Prefetch* p, Il2CppString* path) {
         std::unique_lock<std::mutex> lk(p->mu);
         PfSlot& slot = p->slots[it->second];
         wake = pf_reached(p, it->second);
+        if (!slot.mem.empty() && !g_memBad) f = pf_from_mem(*p->mem, slot, std::u16string_view(key).substr(slash + 1), it->second);
+        if (f) { lk.unlock(); if (wake) p->cv.notify_all(); return f; }
         if (slot.state == PfSlot::kReading) {  // a worker is on it: waiting is quicker than reading it a second time
             p->waits++;
             p->wanted = it->second;
@@ -341,7 +405,8 @@ static int library_folders(std::vector<std::u16string>& out) {
     }
 }
 
-static void pf_fill_slots(Prefetch* p);
+static size_t pf_fill_slots(Prefetch* p);
+static void pf_remember(Prefetch* p);
 
 static void pf_start(Il2CppObject* scanner) {
     auto* set = at<Il2CppObject*>(scanner, kScannerPathSet);
@@ -366,18 +431,23 @@ static void pf_start(Il2CppObject* scanner) {
         for (auto& f : p->folders) if (!g_unchangedFolders.count(dir_key(f.data(), f.size()))) rest.push_back(std::move(f));
         p->folders = std::move(rest);
     }
-    pf_fill_slots(p);
+    if (!p->folders.empty()) p->mem = mem_load();
+    size_t toRead = pf_fill_slots(p);
     if (!g_byteClass && p_get_corlib && p_class_from_name) g_byteClass = p_class_from_name(p_get_corlib(), "System", "Byte");
     if (!g_stringClass && p_get_corlib && p_class_from_name) g_stringClass = p_class_from_name(p_get_corlib(), "System", "String");
     // At most this many; pf_pace decides how many of them read at a time.
-    unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency() / 2));
-    n = std::min(n, (unsigned)(p->folders.size() / 8 + 2));
+    p->fast = fast_scans();
+    const unsigned cores = std::thread::hardware_concurrency();
+    unsigned n = std::max(2u, p->fast ? std::min(16u, cores - cores / 4) : std::min(8u, cores / 2));
+    if (p->fast) p->allowed = (int)n;
+    n = std::min(n, (unsigned)(toRead ? toRead / 8 + 2 : 0));
     {
         std::lock_guard<std::mutex> lk(p->mu);  // the workers look at ths
         for (unsigned i = 0; i < n; i++) p->ths.emplace_back(pf_worker, p);
     }
     g_pf = p;
     logf("prefetch: started for %zu folders on %u threads (%zu already in the song cache)", p->folders.size(), n, all - p->folders.size());
+    if (p->mem) logf("remembered files: %zu needn't be read again (and %zu are, to check)", p->remembered, p->checked);
 }
 
 static void pf_stop() {
@@ -390,7 +460,9 @@ static void pf_stop() {
     logf("prefetch: song.ini served %llu, charts served %llu, MD5 reused %llu, not prefetched %llu, waited for %llu; folder listings served %llu, listed by the game %llu",
          (unsigned long long)p->textHits, (unsigned long long)p->bytesHits, (unsigned long long)p->md5Hits,
          (unsigned long long)p->misses, (unsigned long long)p->waits, (unsigned long long)p->listServed, (unsigned long long)p->listMiss);
-    logf("prefetch: up to %d threads read at a time; the PC was %.0f%% busy on average", p->mostActive, p->busyCount ? 100 * p->busySum / p->busyCount : 0.0);
+    if (p->mem) logf("remembered files: used for %llu song.ini and %llu charts", (unsigned long long)p->memText, (unsigned long long)p->memCharts);
+    pf_remember(p);
+    logf("prefetch: up to %d threads read at a time%s; the PC was %.0f%% busy on average", p->mostActive, p->fast ? " (fast_scans)" : "", p->busyCount ? 100 * p->busySum / p->busyCount : 0.0);
     delete p;
 }
 
@@ -421,7 +493,7 @@ static Il2CppString* hk_ReadAllText(Il2CppString* path, void* mi) {
     if (!r || !r->encoding || r->preamble < 0 || r->preamble > all.len) return orig_ReadAllText(path, mi);
     ByteSpan body{all.ptr + r->preamble, all.len - r->preamble};
     Il2CppString* s = game_GetString(r->encoding, &body, nullptr);
-    p->textHits++;
+    if (f->remembered) p->memText++; else p->textHits++;
     return s;
 }
 
@@ -433,6 +505,7 @@ static Il2CppArray* hk_ReadAllBytes(Il2CppString* path, void* mi) {
     Il2CppArray* a = p_array_new(g_byteClass, f->data.size());
     if (!a) return orig_ReadAllBytes(path, mi);
     std::copy(f->data.begin(), f->data.end(), (uint8_t*)a + kArrayData);  // the array was made this size
+    if (f->remembered) { t_lastChart.reset(); return a; }  // only the start of the chart: never to be taken for it
     p->bytesHits++;
     if (f->chart) { std::swap(t_lastChart, f); pf_recycle(p, std::move(f)); }
     return a;
@@ -626,8 +699,10 @@ static std::u16string dir_key(const char16_t* s, size_t n) {
     return k;
 }
 
-// Where each read-ahead folder is and, from the snapshot, which of its files to read.
-static void pf_fill_slots(Prefetch* p) {
+// Where each read-ahead folder is and, from the snapshot, which of its files to read. Returns how many folders have any.
+static size_t pf_fill_slots(Prefetch* p) {
+    size_t toRead = 0;
+    const uint64_t turn = GetTickCount64() / 1000;  // which ones are checked differs from scan to scan
     p->slots = std::vector<PfSlot>(p->folders.size());
     p->index.reserve(p->folders.size());
     Snapshot* sn = g_snap.load(std::memory_order_acquire);
@@ -638,10 +713,38 @@ static void pf_fill_slots(Prefetch* p) {
         const SnapDir* d = sn ? sn->tree.dir(key) : nullptr;
         if (d && d->ok) {
             p->slots[i].listed = true;
-            for (const SnapEnt& e : d->ents) if (!e.is_dir() && pf_wanted_name(e.key())) p->slots[i].names.push_back(e.name);
+            PfSlot& slot = p->slots[i];
+            for (const SnapEnt& e : d->ents) {
+                if (e.is_dir() || !pf_wanted_name(e.key())) continue;
+                const uint64_t k = mem_key(key + u"\\" + e.key());
+                const MemRec* r = p->mem ? p->mem->find(k) : nullptr;
+                if (r && !mem_same_file(*r, e.data)) r = nullptr;
+                const bool check = r && (r->key + turn) % kMemCheck == 0;
+                if (r && !check) { slot.mem.push_back({r, false}); p->remembered++; continue; }
+                p->checked += check;
+                slot.names.push_back(e.name);
+                slot.learn.push_back({k, e.data, r});
+            }
         }
+        toRead += !p->slots[i].listed || !p->slots[i].names.empty();
         p->index.emplace(key, (int)i);
     }
+    return toRead;
+}
+
+// The scan is over: saves what it read, if anything, and drops files that are gone.
+static void pf_remember(Prefetch* p) {
+    if (!g_memEnabled || !g_memPath[0] || !mem_packer().ready() || (p->learned.empty() && !g_memBad)) return;
+    std::unique_ptr<std::vector<uint64_t>> alive;
+    Snapshot* sn = g_snap.load(std::memory_order_acquire);
+    if (sn && sn->thread == GetCurrentThreadId() && sn->complete) {
+        alive = std::make_unique<std::vector<uint64_t>>();
+        for (const auto& d : sn->tree.dirs)
+            for (const SnapEnt& e : d.second.ents)
+                if (!e.is_dir() && pf_wanted_name(e.key())) alive->push_back(mem_key(d.first + u"\\" + e.key()));
+        std::sort(alive->begin(), alive->end());
+    }
+    mem_save(std::move(p->mem), std::move(p->learned), std::move(alive));
 }
 
 // Lists one folder; its subfolders are added to `subs`. Returns the error if it couldn't be listed whole.
@@ -788,6 +891,8 @@ static Snapshot* build_snapshot() {
     return sn;
 }
 
+static void same_loaded(Il2CppObject* scanner);
+
 static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
     SnapBusy busy;
     snap_free();
@@ -798,6 +903,7 @@ static void hk_CacheLoad(Il2CppObject* self, bool arg, void* mi) {
     struct Guard { ~Guard() { t_inCacheLoad = false; } } guard;
     t_inCacheLoad = true;
     orig_CacheLoad(self, arg, mi);
+    same_loaded(self);
     QueryPerformanceCounter(&t1);
     logf("song cache load (%d): %.2f s, file and folder checks answered from the snapshot %llu, folder listings %llu", (int)arg,
          (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart, (unsigned long long)(g_snapAttrHits - h0),
@@ -1164,6 +1270,15 @@ static bool dir_listing_matches(Il2CppObject* self, Il2CppArray* ours) {
     }
 }
 
+// The cache load only looks for files called video.something among them. Once the listings have passed
+// their self-check it gets just the names that could be that, instead of an object for every file.
+static bool maybe_video(const std::u16string& key) {
+    static constexpr char16_t kVideo[] = u"video";
+    if (key.size() < 5) return false;
+    for (size_t i = 0; i < 5; i++) if (key[i] < 128 && key[i] != kVideo[i]) return false;
+    return true;
+}
+
 static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
     Snapshot* sn = (g_dirListOff || !self || !il2cpp.object_new) ? nullptr : my_snap();
     if (!sn) return orig_DirInfoEnumerateFiles(self, mi);
@@ -1175,8 +1290,9 @@ static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
     dir_key_into(key, full->chars, (size_t)full->length);
     const SnapDir* d = sn->tree.dir(key);
     if (!d || !d->ok) return orig_DirInfoEnumerateFiles(self, mi);
+    const bool videoOnly = t_inCacheLoad && g_dirListChecked.load() >= kListChecks;
     size_t n = 0;
-    for (const SnapEnt& e : d->ents) if (!e.is_dir()) n++;
+    for (const SnapEnt& e : d->ents) if (!e.is_dir() && (!videoOnly || maybe_video(e.key()))) n++;
     Il2CppArray* arr = p_array_new(g_fileInfoClass, n);
     if (!arr) return orig_DirInfoEnumerateFiles(self, mi);
     // Path.Join(the folder's full path without a trailing separator, name)
@@ -1188,7 +1304,7 @@ static Il2CppObject* hk_DirInfoEnumerateFiles(Il2CppObject* self, void* mi) {
     auto** slots = (void**)((uint8_t*)arr + kArrayData);
     size_t i = 0;
     for (const SnapEnt& e : d->ents) {
-        if (e.is_dir()) continue;
+        if (e.is_dir() || (videoOnly && !maybe_video(e.key()))) continue;
         dir.resize(dirLen);
         dir += e.name;
         Il2CppString* ps = p_string_new_utf16(dir.data(), (int32_t)dir.size());

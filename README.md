@@ -14,8 +14,8 @@ Clone Hero folder.
 
 What it changes:
 
-- Song scans take less time: with about 32,000 charts, a full scan takes about 40 s and a
-  rescan 2.5 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache
+- Song scans take less time: with about 32,000 charts, the first full scan takes about a
+  minute, later full scans about 8 s and a rescan 1.6 s (see [Speed](#speed); yours depend on your library, CPU and drive). The song cache
   holds the same songs as without FST, minus the repeated names each rescan adds (see
   [How it works](#how-it-works)).
 - F9 starts a rescan from the main menu, song select or an online lobby, and other programs
@@ -36,17 +36,19 @@ Everything else in the game is left alone.
 
 ## Speed
 
-With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169 with FST
-v2.2.0:
+With a library of about 32,000 charts on an SSD, on Clone Hero v1.1.0.6169:
 
 | | Time |
 |---|---|
-| Full scan | about 40 s |
-| F9 rescan | 2.5 s |
+| First full scan | about 65 s |
+| Full scans after that | about 8 s |
+| F9 rescan | 1.6 s |
 | Loading the song cache when the game starts | 0.16 s |
 
 - **Full scan:** no song cache, from starting the game until the cache is written, with the song
   files read from the drive. Most of that is Windows Defender checking each file as it's opened.
+  After the first one, FST only opens songs that are new or changed. About 4 s of each is the game
+  starting.
 - **F9 rescan:** with the song cache already there and nothing changed, from pressing F9 to the end
   of the scan. The first one with a new FST version takes about 4 s, for its self-checks.
 - **Loading the song cache:** part of every start of the game.
@@ -63,7 +65,8 @@ PC is busy with something else, such as a stream, so a full scan takes longer th
 FST keeps its files in a folder named `FST`, next to the dll: `FST.log`, listing what it switched
 on and how long each full scan took, `FST.status` (see
 [Rescanning from Truss](#rescanning-from-truss)), `FST.midcheck` (see
-[How it works](#how-it-works)) and `FST.plays` (see [Play history](#play-history)). Files that
+[How it works](#how-it-works)), `FST.scanned` (what it read from your songs, so unchanged ones
+aren't read again) and `FST.plays` (see [Play history](#play-history)). Files that
 v2.3.0 and older left next to the dll are moved there. Once you've pressed F8 in an online song
 there's also `FST.ini`, next to the dll (see [Highway layouts](#highway-layouts)). To uninstall,
 delete `winhttp.dll` (and the `FST` folder and `FST.ini`).
@@ -165,7 +168,8 @@ The layouts have been tested with simulated lobbies, not yet in a real one.
 ## Mouse in the server browser
 
 In the online server list, the mouse wheel scrolls, pointing at a server highlights it, and clicking
-it does the same as pressing green. A click within 0.3 seconds of the list changing under the mouse is
+it does the same as pressing green. The highlight goes away while the mouse is off the servers; moving
+with the frets brings it back, and so does green, which then joins on the next press. A click within 0.3 seconds of the list changing under the mouse is
 ignored, so you don't join a different server than the one you aimed at. The guitar, controller and
 keyboard work as before.
 
@@ -191,8 +195,17 @@ mouse=0
 Off by default; `menu_mouse=1` in [Settings](#settings) turns it on. Pointing at a row highlights it,
 clicking does what green does, right-clicking what red does, and the wheel moves through the menu or
 scrolls it. In the game's settings one click flips a checkbox, a dropdown opens a list to choose from
-and sliders can be dragged. Clicking a player's bar at the bottom opens their profile. The guitar,
-controller and keyboard work as before.
+and sliders can be dragged. Clicking a player's bar at the bottom opens their profile.
+The highlight goes away while the mouse is off the rows, as in the server browser, except in the song
+list and the settings' categories. The guitar, controller and keyboard work as before.
+
+In the song list, pointing at a song only highlights it. A click chooses it and plays its preview, which
+goes on while you point at others, and clicking it again opens it. Holding the button does what holding
+green does: it starts a setlist with that song or, with a setlist open, plays the setlist. The wheel moves
+one song at a time. Off the list, the highlight goes back to the chosen song.
+
+The coloured frets in the bar over the list are buttons too: click one to press it, or hold the mouse on it
+for what it does when held. A right-click closes search and the scoring info.
 
 ## Escape to pause
 
@@ -264,9 +277,11 @@ cache like any other. Every other song stays the same. To turn it off, see [Sett
 
 ## Settings
 
-Everything but the mouse in the menus is on by default. These can be changed in `FST.ini` (next to
-the dll; make the file if there isn't one), or in Truss under Settings > FST. They apply the next
-time the game starts:
+Everything but the mouse in the menus and `fast_scans` is on by default. These can be changed in `FST.ini` (next to
+the dll; make the file if there isn't one), or in Truss under Settings > FST. A change applies within
+a second, also in the middle of a song; the game doesn't have to be restarted. The highway layouts and
+the server browser's `mouse` setting work the same way. After turning `long_paths` on, rescan to add the
+songs that were left out.
 
 ```ini
 [options]
@@ -275,6 +290,7 @@ play_history=0
 long_paths=0
 escape_pause=0
 menu_mouse=1
+fast_scans=1
 ```
 
 | Setting | What it does |
@@ -284,9 +300,10 @@ menu_mouse=1
 | `long_paths` | [long path](#long-paths) support |
 | `escape_pause` | [Escape to pause](#escape-to-pause) |
 | `menu_mouse` | the [mouse in the menus](#mouse-in-the-menus-experimental); experimental, off unless set to `1` |
+| `fast_scans` | reads up to 16 files at a time during a scan, however busy the PC is; off unless set to `1`. It can slow down everything else while it scans, so leave it off if you stream |
 
-The rest are environment variables, set before starting the game. `0` in the last three does the same
-as the settings above:
+The rest are environment variables, set before starting the game. `0` in the last three turns the same
+thing off as the settings above, but until the game is closed, whatever `FST.ini` says:
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -296,6 +313,8 @@ as the settings above:
 | `FST_MIDSCAN` | on | `0` turns off FST's own reading of `.mid` charts; `check` reads every chart both ways and compares (slower, for testing) |
 | `FST_CHARTSCAN` | on | the same for `.chart` charts |
 | `FST_NAMES` | on | `0` keeps the repeated names a rescan adds to the song cache, as the game does |
+| `FST_REMEMBER` | on | `0` reads every song again on a full scan, and doesn't use or save `FST.scanned` |
+| `FST_SAMECACHE` | on | `0` saves the song cache after every scan, also when nothing changed |
 | `FST_BACKGROUND_FPS` | `60` | frame cap while in the background; `0` turns it off |
 | `FST_PLAYS` | on | `0` turns off the play history (see [Play history](#play-history)) |
 | `FST_LONGPATHS` | on | `0` turns off long path support (see [Long paths](#long-paths)) |
@@ -335,7 +354,14 @@ ahead is read by the game as usual, and `song.ini` is still decoded by the game'
 
 A virus scanner checks each file as it's opened, which can keep about one CPU core busy for every
 thread that reads. So FST looks at how busy the whole PC is ten times a second: under 40% it lets
-one more thread read (up to 8), over 50% one fewer, down to a single one.
+one more thread read (up to 8), over 50% one fewer, down to a single one. `fast_scans=1` turns that
+limit off and uses up to 16 threads, leaving a quarter of the CPU's cores free.
+
+**Remembering files.** FST keeps what the scan needs from each `song.ini` and chart in `FST.scanned`,
+with the file's size and times. If those are the same in the next scan, FST answers from there and the
+file isn't opened. One in 512 is read anyway and compared, and if one ever differs, FST throws away
+what it remembered and reads everything again. A damaged `FST.scanned` is ignored. `FST_REMEMBER=0`
+turns this off.
 
 **Folder listings.** For each song folder the scan asks Windows for the list of files in it.
 FST has already listed that folder, in the listing described next or on the background threads from
@@ -382,6 +408,12 @@ that's a length check and a byte comparison, so FST does that directly.
 **Saving the cache.** After the scan, the game checks the last-modified time of each song's
 `song.ini` and chart, about 60,000 checks one after another. FST runs those checks on a few
 threads just before that step and hands the results over as the game asks for them.
+
+**An unchanged cache.** The game saves the whole song cache after every rescan. FST skips that if the
+file would come out the same: the scan added no songs and wrote to no `song.ini`, nothing else has
+touched the file, and its number of songs, names and overall fingerprint match what the game has. The first time,
+and now and then after that, the game saves it anyway and FST compares the two files; if they differ,
+the cache is saved after every scan again. `FST_SAMECACHE=0` turns this off.
 
 **Repeated names.** The song cache starts with tables of every song name, artist, album and so on.
 Loading the cache fills those tables but not the lookup the game uses to avoid adding a name twice,
@@ -460,13 +492,14 @@ path at the top of `build.bat`.
 - `midscan.h` and `chartscan.h`: read the facts the scan keeps from a `.mid` or `.chart` chart
   (see Reading .mid and .chart charts), with the rules they follow written at the top
 - `fst.cpp`: everything else. Each patch has its own section with the game addresses it uses, the
-  bytes it expects to find there, and a comment on what the original code does. Seven parts
+  bytes it expects to find there, and a comment on what the original code does. Several parts
   are kept in their own files, which `fst.cpp` includes in place: `fst_prefetch.h` (reading ahead,
   the Songs snapshot, folder listings), `fst_rescan.h` (F9, requested rescans, online lobbies, the
   song-list upload), `fst_native.h` (native MD5 and the native chart step), `fst_names.h`
-  (repeated names in the song cache), `fst_highways.h`
+  (repeated names in the song cache), `fst_remember.h` (files that were read before),
+  `fst_samecache.h` (not saving an unchanged song cache), `fst_highways.h`
   (highway layouts for online songs, F8), `fst_plays.h` (the play history) and
-  `fst_serverlist.h` (the mouse in the server browser)
+  `fst_serverlist.h` (the mouse in the server browser), `fst_songbar.h` (the frets over the song list)
 - `forwards.h`: forwards every WinHTTP function to the real `winhttp.dll` in System32, so the game
   and anything else using it work as normal
 - `build.bat`: builds `winhttp.dll` with MSVC (static runtime, so there's nothing else to install)

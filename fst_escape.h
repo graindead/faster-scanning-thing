@@ -1,5 +1,5 @@
-// Escape pauses a song, as Start does. escape_pause=0 under [options] in FST.ini turns it off, and
-// then nothing here is hooked.
+// Escape pauses a song, as Start does. escape_pause=0 under [options] in FST.ini turns it off:
+// the hook stays, and does nothing.
 //
 // BasePlayer.Update is where the game does it: if the song isn't paused and a local player pressed Start,
 // it calls GameManager's pause function for that player. FST makes the same call from GameManager.Update.
@@ -38,7 +38,7 @@ static void hk_GameUpdate(Il2CppObject* gm, void* mi) {
     const bool playing = seen == gm && !wasPaused && !paused;
     seen = gm;
     wasPaused = paused;
-    if (!escape_pressed() || !playing || !at<uint8_t>(gm, kGmReady) || at<uint8_t>(gm, kGmSongOver) || screen_is_fading()) return;
+    if (!g_escapePause || !escape_pressed() || !playing || !at<uint8_t>(gm, kGmReady) || at<uint8_t>(gm, kGmSongOver) || screen_is_fading()) return;
     Il2CppObject* player = first_local_player();
     if (!player) return;
     logf("escape: pausing the song");
@@ -47,9 +47,8 @@ static void hk_GameUpdate(Il2CppObject* gm, void* mi) {
 }
 
 static void hook_escape(uint8_t*& nearMem) {
-    if (!option_on(L"escape_pause", nullptr)) { logf("escape: off"); return; }
     uint8_t* fn = (uint8_t*)(g_base + RVA_GameUpdate);
     if (memcmp(fn, kGameUpdatePrologue, sizeof kGameUpdatePrologue) != 0) { logf("escape: the game's code is different; left alone"); return; }
     orig_GameUpdate = (MenuUpdateFn)hook_prologue(nearMem, fn, sizeof kGameUpdatePrologue, (void*)hk_GameUpdate);
-    logf("escape pauses songs");
+    logf(g_escapePause ? "escape pauses songs" : "escape: off");
 }

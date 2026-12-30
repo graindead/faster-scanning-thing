@@ -69,15 +69,21 @@ static constexpr float kVersusStackBottom = 0.42f;
 
 // layout2, layout3 and layout4 in FST.ini. Up to v2.3.0 there was one choice for all, "layout",
 // which still counts for the sizes without one of their own.
-static void load_layouts() {
+static int read_layouts() {  // one digit for each number of players
     auto read = [](const wchar_t* key, int none) {
         int v = (int)GetPrivateProfileIntW(L"highways", key, none, g_iniPath);
         return v >= 0 && v < kLayoutCount ? v : none;
     };
     int all = read(L"layout", kLayoutGame);
-    g_layouts[2] = read(L"layout2", all);
-    g_layouts[3] = read(L"layout3", all);
-    g_layouts[4] = read(L"layout4", all);
+    return read(L"layout2", all) * 100 + read(L"layout3", all) * 10 + read(L"layout4", all);
+}
+
+static std::atomic<int> g_layoutsRead{-1};  // from a changed FST.ini, for the main thread to take; -1: nothing new
+
+static void set_layouts(int read) {
+    g_layouts[2] = read / 100;
+    g_layouts[3] = read / 10 % 10;
+    g_layouts[4] = read % 10;
 }
 
 static std::string layouts_text() {
@@ -351,6 +357,7 @@ static void note_resting_place(Il2CppObject* playerCamera) {
 }
 
 static void hk_PlayerCameraUpdate(Il2CppObject* self, void* mi) {
+    if (g_layoutsRead.load(std::memory_order_relaxed) >= 0) set_layouts(g_layoutsRead.exchange(-1));
     Il2CppObject* bp = at<Il2CppObject*>(self, kPcPlayer);
     Il2CppObject* gm = unity_alive(bp) ? at<Il2CppObject*>(bp, kBpGameManager) : nullptr;
     if (!unity_alive(gm)) { orig_PlayerCameraUpdate(self, mi); return; }
@@ -453,7 +460,7 @@ static void install_highways(uint8_t*& nearMem) {
     auto resolve = (void* (*)(const char*))GetProcAddress((HMODULE)g_base, "il2cpp_resolve_icall");
     unity_CameraSetDepth = resolve ? (decltype(unity_CameraSetDepth))resolve("UnityEngine.Camera::set_depth") : nullptr;
     if (!unity_CameraSetDepth) logf("camera depth function not found; highways may overlap in the game's order");
-    load_layouts();
+    set_layouts(read_layouts());
     orig_PlayerCameraUpdate = (MenuUpdateFn)prepare_hook(nearMem, up, sizeof kPlayerCameraUpdatePrologue, (void*)hk_PlayerCameraUpdate, g_cameraPatch);
     g_cameraReady = true;
     logf("highway layouts ready for online songs with 2 to 4 highways (F8; now: %s)", layouts_text().c_str());

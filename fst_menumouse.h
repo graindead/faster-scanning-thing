@@ -18,16 +18,18 @@ static constexpr uintptr_t RVA_TransformPoint = 0x28a1150;       // void (Transf
 static constexpr uintptr_t RVA_WorldToScreen = 0x28727d0;        // Vector3* (Vector3* out, Camera*, Vector3*, MI*)
 static constexpr uintptr_t RVA_ComponentTransform = 0x288fb10;   // Transform (Component*, MI*)
 
-static constexpr size_t kSlotRedraw = 7, kSlotDown = 29, kSlotUp = 32, kSlotRed = 35,
+static constexpr size_t kSlotPaint = 4, kSlotRedraw = 7, kSlotDown = 29, kSlotGreenHeld = 31, kSlotUp = 32, kSlotRed = 35,
                         kSlotGreenUp = 25;  // green let go: what chooses in the song list, the section list and profiles
 static constexpr size_t kMenuPlayer = 0x20, kMenuRowsShown = 0x48, kMenuTexts = 0x88, kMenuBackgrounds = 0x90, kMenuProfile = 0x9c,
-                        kMenuWindow = 0xe4, kMenuScrollRect = 0xf0, kMenuPressedBy = 0xf8, kMenuOpenSetting = 0x30, kMenuStrings = 0x58;
+                        kMenuWindow = 0xe4, kMenuScrollRect = 0xf0, kMenuPressedBy = 0xf8, kMenuOpenSetting = 0x30, kMenuStrings = 0x58,
+                        kMenuHoldTime = 0xd8;  // seconds
 static constexpr size_t kSetMenu = 0x128, kSetStepper = 0x130, kSetSliders = 0x160;     // BaseSettingMenu
 static constexpr size_t kStepValue = 0x10, kStepMin = 0x14, kStepMax = 0x18;
 static constexpr size_t kGvPlayers = 0x38, kGvOnlyPlayer = 0x40;
 static constexpr size_t kPlayerBusy = 0x2c;
+static constexpr uintptr_t RVA_ScreenHeight = 0x2888f00;        // int Screen.height (MI*)
 static constexpr uintptr_t RVA_FrameCount = 0x289f1c0;           // int Time.frameCount (MI*)
-static constexpr int kSettingsInView = 7, kSongsPerNotch = 3, kFramesAway = 5;
+static constexpr int kSettingsInView = 7, kFramesAway = 5;
 
 static bool mouse_down(int button) { return ((bool (*)(int, void*))(g_base + RVA_MousePressed))(button, nullptr); }
 static bool mouse_held(int button) { return ((bool (*)(int, void*))(g_base + RVA_MouseHeld))(button, nullptr); }
@@ -226,15 +228,214 @@ static void click_profile(Il2CppObject* menu, Il2CppObject* owner, Vec2 point) {
     ((MenuUpdateFn)(g_base + RVA_ProfileOpen))(menu, nullptr);
 }
 
-struct MenuSeen { int last = 0; ULONGLONG opened = 0; Vec2 point{}; float notches = 0; bool dragging = false; };
+struct MenuSeen {
+    int last = 0; ULONGLONG opened = 0; Vec2 point{}; float notches = 0; bool dragging = false;
+    bool dim = false; size_t hiddenBar = 0;  // the field of the bar that's off
+    int dimRow = 0, dimFirst = 0;
+    Vec2 fretPoint{-1000, -1000};  // the mouse when the frets brought the highlight back
+    int hover = -1, hoverRow = 0, hoverFirst = 0;           // the song list: the row under the mouse, and what was chosen then
+    int pressed = -1; ULONGLONG pressedAt = 0; bool opens = false;  // a click on a song that hasn't been let go
+    int barLit = -1, barPressed = -1; Vec3 barSize{};       // the buttons over the song list: fst_songbar.h
+};
+static std::unordered_map<Il2CppObject*, MenuSeen> g_menus;
+
+// ---- no highlight while the mouse is off the rows (the server list has its own: see dim_list)
+// The menu keeps its highlighted row; it's only painted as the others are. Not in the song list, where the
+// chosen song gets it back, nor the settings' categories, where it says which page is open.
+struct Paint { float r, g, b, a; };
+static constexpr size_t kMenuUnlitText = 0xa0, kMenuUnlitBack = 0xb0, kMenuBar = 0xc0;  // a lit row has the two the other way round
+static constexpr size_t kPrLitText = 0x16c, kPrText = 0x17c, kScrollingText = 0x30; // PracticeSectionMenu, and the text in its ScrollingText
+static constexpr size_t kSlotGetPaint = 22, kSlotSetPaint = 23;                         // of a Graphic
+
+// The white bar behind the highlighted row, where a menu has one. The player's box has one per page.
+static size_t bar_field(Il2CppObject* menu, MenuKind kind) {
+    return kind == MenuKind::PlayerBox ? 0x1f8 + 8 * (size_t)std::clamp(at<int32_t>(menu, 0x120), 0, 3) : kMenuBar;
+}
+
+static Paint paint_of(Il2CppObject* graphic) {
+    Paint p{};
+    ((void (*)(Paint*, Il2CppObject*, void*))menu_slot(graphic, kSlotGetPaint))(&p, graphic, at<void*>(graphic->klass, kVtable + 16 * kSlotGetPaint + 8));
+    return p;
+}
+
+static void set_paint(Il2CppObject* graphic, Paint to) {
+    ((void (*)(Il2CppObject*, Paint*, void*))menu_slot(graphic, kSlotSetPaint))(graphic, &to, at<void*>(graphic->klass, kVtable + 16 * kSlotSetPaint + 8));
+}
+
+// From one colour to another, if it has the first; how see-through it is can stay its own.
+static bool repaint(Il2CppObject* graphic, const Paint& from, Paint to, bool keepAlpha) {
+    if (!unity_alive(graphic)) return false;
+    const Paint is = paint_of(graphic);
+    if (std::fabs(is.r - from.r) + std::fabs(is.g - from.g) + std::fabs(is.b - from.b) > 0.01f) return false;
+    if (keepAlpha) to.a = is.a;
+    set_paint(graphic, to);
+    return true;
+}
+
+// Every frame, after whatever the game drew in it.
+static void paint_dim(Il2CppObject* menu, MenuKind kind, MenuSeen& seen) {
+    const int row = at<int32_t>(menu, kMenuRow);
+    const Paint unlitText = at<Paint>(menu, kMenuUnlitText), unlitBack = at<Paint>(menu, kMenuUnlitBack);
+    Il2CppObject* text = array_item(menu_texts(menu, kind), row);
+    const bool wasLit = repaint(array_item(menu_bars(menu, kind), row), unlitText, unlitBack, false);
+    if (kind != MenuKind::Practice) repaint(text, unlitBack, unlitText, true);
+    else if (wasLit && unity_alive(text)) repaint(at<Il2CppObject*>(text, kScrollingText), at<Paint>(menu, kPrLitText), at<Paint>(menu, kPrText), true);
+    const size_t field = bar_field(menu, kind);
+    Il2CppObject* bar = at<Il2CppObject*>(menu, field);
+    if (unity_alive(bar) && on_screen(bar)) {
+        game_SetActive(game_GetGameObject(bar, nullptr), false, nullptr);
+        seen.hiddenBar = field;
+    }
+}
+
+static void light_menu(Il2CppObject* menu, MenuSeen& seen) {
+    if (!seen.dim) return;
+    seen.dim = false;
+    Il2CppObject* bar = seen.hiddenBar ? at<Il2CppObject*>(menu, seen.hiddenBar) : nullptr;
+    if (unity_alive(bar)) game_SetActive(game_GetGameObject(bar, nullptr), true, nullptr);
+    seen.hiddenBar = 0;
+    call_slot(menu, kSlotDraw);
+}
+
+// ---- the song list: only the highlight follows the mouse. The song chosen with a click or the frets stays
+// chosen, so its preview plays on. The game's own painting does it, told of another row for that long.
+static constexpr uintptr_t RVA_SongRow = 0x224b90, RVA_SongRowCount = 0x229810;  // object* (int, MI*) / int (MI*): songs and headings
+static constexpr size_t kSongArtists = 0x230, kSongCanPlay = 0x71;
+
+// That painting darkens the text of the song it lights, but only drawing the whole list puts it back.
+static void unlight_song(Il2CppObject* menu, int row) {
+    const int index = at<int32_t>(menu, kMenuScroll) + row;
+    if (row < 0 || index < 0 || index >= ((int (*)(void*))(g_base + RVA_SongRowCount))(nullptr)) return;
+    Il2CppObject* entry = ((Il2CppObject* (*)(int, void*))(g_base + RVA_SongRow))(index, nullptr);
+    const bool grey = entry && !strcmp(il2cpp.class_get_name(entry->klass), "SongEntry") && !at<uint8_t>(entry, kSongCanPlay);
+    const float c = grey ? 0.5f : 1.0f;
+    for (size_t texts : {kMenuTexts, kSongArtists})
+        if (Il2CppObject* text = array_item(at<void*>(menu, texts), row); unity_alive(text)) set_paint(text, {c, c, c, 1});
+}
+
+static void paint_hover(Il2CppObject* menu, int row) {
+    const int chosen = at<int32_t>(menu, kMenuRow);
+    if (row != chosen) unlight_song(menu, chosen);
+    put<int32_t>(menu, kMenuRow, row);
+    struct PutBack { Il2CppObject* menu; int row; ~PutBack() { put<int32_t>(menu, kMenuRow, row); } } putBack{menu, chosen};
+    call_slot(menu, kSlotPaint);
+}
+
+static void end_hover(Il2CppObject* menu, MenuSeen& seen) {
+    if (seen.hover < 0) return;
+    if (seen.hover != at<int32_t>(menu, kMenuRow)) unlight_song(menu, seen.hover);
+    seen.hover = -1;
+    call_slot(menu, kSlotPaint);
+}
+
+// Between two rows, or on a heading between them: crossing it isn't leaving the list.
+static bool between_rows(Il2CppObject* menu, MenuKind kind, Vec2 point) {
+    const float height = (float)((int (*)(void*))(g_base + RVA_ScreenHeight))(nullptr);
+    auto near_row = [&](float way) {
+        for (float part : {0.02f, 0.05f})
+            if (menu_row_at(menu, kind, {point.x, point.y + way * part * height}) >= 0) return true;
+        return false;
+    };
+    return near_row(1) && near_row(-1);
+}
+
+// Green with nothing highlighted, or another song than the chosen one, brings the highlight back instead of
+// choosing a row that isn't marked.
+// Some menus choose when green is let go, so that's left out with it.
+struct GreenFns { MenuUpdateFn down, up; };
+static std::unordered_map<void*, GreenFns> g_greens;  // by class
+static Il2CppObject* g_greenTaken;
+
+static void hk_MenuGreen(Il2CppObject* menu, void* mi) {
+    g_greenTaken = nullptr;
+    auto it = g_menus.find(menu);
+    const bool elsewhere = it != g_menus.end() && it->second.hover >= 0 && it->second.hover != at<int32_t>(menu, kMenuRow);
+    if (it == g_menus.end() || (!it->second.dim && !elsewhere)) return g_greens[menu->klass].down(menu, mi);
+    it->second.fretPoint = it->second.point;
+    light_menu(menu, it->second);
+    end_hover(menu, it->second);
+    g_greenTaken = menu;
+}
+
+static void hk_MenuGreenUp(Il2CppObject* menu, void* mi) {
+    if (g_greenTaken != menu) return g_greens[menu->klass].up(menu, mi);
+    g_greenTaken = nullptr;
+}
+
+static void take_greens(Il2CppObject* menu) {  // the game calls both through the class's table of functions
+    if (g_greens.find(menu->klass) != g_greens.end()) return;
+    g_greens[menu->klass] = {(MenuUpdateFn)menu_slot(menu, kSlotGreen), (MenuUpdateFn)menu_slot(menu, kSlotGreenUp)};
+    put<void*>(menu->klass, kVtable + 16 * kSlotGreen, (void*)hk_MenuGreen);
+    put<void*>(menu->klass, kVtable + 16 * kSlotGreenUp, (void*)hk_MenuGreenUp);
+}
+
+static void dim_menu(Il2CppObject* menu, MenuKind kind, MenuSeen& seen) {
+    take_greens(menu);
+    seen.dim = true;
+    seen.dimRow = at<int32_t>(menu, kMenuRow);
+    seen.dimFirst = at<int32_t>(menu, kMenuScroll);
+    paint_dim(menu, kind, seen);
+}
+
+#include "fst_songbar.h"
+
+// A click chooses a song, a click on the chosen one opens it when it's let go, and holding the button does
+// what holding green does: a setlist, or a start of the one that's open.
+static void songs_mouse(Il2CppObject* menu, Il2CppObject* player, MenuSeen& seen, Vec2 point, bool moved, bool pressed, bool held, int row, ULONGLONG now) {
+    if (pressed && row >= 0) {
+        end_hover(menu, seen);
+        seen.opens = row == at<int32_t>(menu, kMenuRow);
+        seen.pressed = row;
+        seen.pressedAt = now;
+        if (!seen.opens) logf("menu mouse: song row %d chosen", row + 1);
+        choose_row(menu, row);
+        return;
+    }
+    if (seen.pressed >= 0) {
+        if (row != seen.pressed || row != at<int32_t>(menu, kMenuRow)) seen.pressed = -1;  // moved off it, or the frets moved
+        else if (!held) {
+            seen.pressed = -1;
+            if (!seen.opens) return;
+            logf("menu mouse: SongSelect: row %d clicked", row + 1);
+            press_green(menu, player);
+        } else if (now - seen.pressedAt >= (ULONGLONG)(at<float>(menu, kMenuHoldTime) * 1000)) {
+            seen.pressed = -1;
+            logf("menu mouse: song row %d held", row + 1);
+            press(menu, player, kSlotGreen);
+            press(menu, player, kSlotGreenHeld);
+        }
+        return;
+    }
+    if (!moved || std::hypot(point.x - seen.fretPoint.x, point.y - seen.fretPoint.y) <= kFretNudge) return;
+    seen.fretPoint = {-1000, -1000};
+    if (row < 0) {
+        if (!between_rows(menu, MenuKind::Songs, point)) end_hover(menu, seen);
+        return;
+    }
+    take_greens(menu);
+    if (row != seen.hover) {
+        unlight_song(menu, seen.hover);
+        paint_hover(menu, row);
+    }
+    seen.hover = row;
+    seen.hoverRow = at<int32_t>(menu, kMenuRow);
+    seen.hoverFirst = at<int32_t>(menu, kMenuScroll);
+}
 
 // After the game's own update of a menu, on the game's main thread.
 static void menu_mouse(Il2CppObject* menu) {
-    static const bool on = option_on(L"menu_mouse", nullptr, false);
-    if (!on) return;
+    if (!g_menuMouse) {  // switched off: a menu the mouse had changed goes back to how the game has it
+        if (g_list.menu == menu) close_list();
+        if (auto it = g_menus.find(menu); it != g_menus.end()) {
+            light_menu(menu, it->second);
+            end_hover(menu, it->second);
+            if (it->second.barLit >= 0) light_bar(menu, it->second, -1);
+            g_menus.erase(it);
+        }
+        return;
+    }
     const MenuKind kind = menu_kind(menu);
     if (kind == MenuKind::None) return;
-    static std::unordered_map<Il2CppObject*, MenuSeen> menus;
     static ULONGLONG frontSince;
     static struct { Il2CppObject* menu; int row; ULONGLONG at; } next;  // a setting clicked while the categories had the buttons
     const ULONGLONG now = GetTickCount64();
@@ -242,25 +443,44 @@ static void menu_mouse(Il2CppObject* menu) {
     const int frame = ((int (*)(void*))(g_base + RVA_FrameCount))(nullptr);
     if (g_list.menu == menu) g_list.last = frame;
     else if (g_list.menu && frame - g_list.last > kFramesAway) close_list();  // the menu it belongs to has gone
-    if (menus.size() > 64) menus.clear();  // the game makes new menus each time it loads them
-    MenuSeen& seen = menus[menu];
+    if (g_menus.size() > 64)  // the game makes new menus each time it loads them
+        for (auto it = g_menus.begin(); it != g_menus.end();) it = frame - it->second.last > kFramesAway ? g_menus.erase(it) : std::next(it);
+    MenuSeen& seen = g_menus[menu];
     const bool opened = !seen.opened || frame - seen.last > kFramesAway;
-    if (opened) seen = {frame, now};
+    if (opened) {
+        light_menu(menu, seen);
+        end_hover(menu, seen);
+        if (seen.barLit >= 0) light_bar(menu, seen, -1);
+        seen = {};
+        seen.opened = now;
+    }
     seen.last = frame;
-    if (!window_is_ours()) { frontSince = 0; return; }
+    if (seen.dim && (at<int32_t>(menu, kMenuRow) != seen.dimRow || at<int32_t>(menu, kMenuScroll) != seen.dimFirst ||
+                     (seen.hiddenBar && seen.hiddenBar != bar_field(menu, kind)) || at<void*>(menu, kMenuOpenSetting))) {
+        seen.fretPoint = seen.point;  // the frets did something
+        light_menu(menu, seen);
+    }
+    if (seen.dim) paint_dim(menu, kind, seen);
+    if (seen.hover >= 0 && (at<int32_t>(menu, kMenuRow) != seen.hoverRow || at<int32_t>(menu, kMenuScroll) != seen.hoverFirst)) {
+        seen.fretPoint = seen.point;
+        end_hover(menu, seen);
+    }
+    if (seen.hover >= 0) paint_hover(menu, seen.hover);  // the game may have drawn the list again
+    if (!window_is_ours()) { frontSince = 0; seen.pressed = seen.barPressed = -1; return; }
     if (!frontSince) frontSince = now;
     const ListMouse m = list_mouse();
     const Vec2 point{m.x, m.y};
     const bool moved = !opened && (m.x != seen.point.x || m.y != seen.point.y);
     seen.point = point;
     const bool back = mouse_down(1), held = mouse_held(0);
+    if (back && kind == MenuKind::Profile && close_song_popup()) return;
     const int next_row = next.row;
     const bool clickedBefore = next.menu == menu && now - next.at < 500;
     const bool listOpen = g_list.menu == menu;
     // The frets still work: the list closes when they do something
     if (listOpen && (at<int32_t>(menu, kMenuRow) != g_list.row || at<void*>(menu, kMenuOpenSetting) || at<uint8_t>(menu, kMenuNoControls))) { close_list(); return; }
-    if (!moved && m.wheel == 0 && !m.pressed && !back && !seen.dragging && !clickedBefore && !(listOpen && g_list.dragging)) return;
-    if (!on_screen(menu) || screen_is_fading() || editor_open()) return;
+    if (!moved && m.wheel == 0 && !m.pressed && !back && !seen.dragging && seen.pressed < 0 && seen.barPressed < 0 && !clickedBefore && !(listOpen && g_list.dragging)) return;
+    if (!on_screen(menu) || screen_is_fading() || editor_open()) { seen.pressed = seen.barPressed = -1; return; }
     // Not the click that opened this menu, or that brought the window to the front
     const bool settled = now - seen.opened >= kListSettleMs && now - frontSince >= kListSettleMs;
     // The profile menus are always there, at the bottom of the screen; only an open one has rows to choose
@@ -272,9 +492,9 @@ static void menu_mouse(Il2CppObject* menu) {
         }
     }
     if (moved) ((void (*)(bool, void*))(g_base + RVA_SetCursorVisible))(true, nullptr);
-    if (at<uint8_t>(menu, kMenuNoControls)) return;
+    if (at<uint8_t>(menu, kMenuNoControls)) { seen.pressed = seen.barPressed = -1; return; }
     Il2CppObject* player = clicking_player(menu);
-    if (!player) return;  // nobody could use the frets here either (their profile is open, or nobody has joined)
+    if (!player) { seen.pressed = seen.barPressed = -1; return; }  // nobody could use the frets here either (their profile is open, or nobody has joined)
     const char* name = il2cpp.class_get_name(menu->klass);
 
     if (listOpen) {
@@ -324,7 +544,7 @@ static void menu_mouse(Il2CppObject* menu) {
         settingOpen = at<void*>(menu, kMenuOpenSetting);
     }
     if (m.wheel != 0) {
-        seen.notches += m.wheel * (kind == MenuKind::Songs ? kSongsPerNotch : 1);
+        seen.notches += m.wheel;
         int steps = (int)seen.notches;
         seen.notches -= (float)steps;
         Il2CppObject* view = at<Il2CppObject*>(menu, kMenuScrollRect);
@@ -333,14 +553,24 @@ static void menu_mouse(Il2CppObject* menu) {
             put<int32_t>(menu, kMenuWindow, std::clamp(at<int32_t>(menu, kMenuWindow) - steps, 0, last));
             ((MenuUpdateFn)(g_base + RVA_MenuShowScroll))(menu, nullptr);
         } else {
+            seen.fretPoint = point;  // the highlight is on what the wheel chooses until the mouse moves on
+            seen.pressed = seen.barPressed = -1;
+            end_hover(menu, seen);
             for (int i = 0; i < std::min(std::abs(steps), 30); i++) call_slot(menu, steps > 0 ? kSlotUp : kSlotDown);
             return;
         }
     }
 
     int row = menu_row_at(menu, kind, point);
-    // The song under the mouse isn't chosen until it's clicked: its preview would start over at every move
-    if (row >= 0 && !settingOpen && kind != MenuKind::Songs) choose_row(menu, row);
+    if (kind != MenuKind::Songs && kind != MenuKind::Settings && !settingOpen) {
+        if (row >= 0) { seen.fretPoint = {-1000, -1000}; light_menu(menu, seen); }
+        else if (moved && !seen.dim && std::hypot(point.x - seen.fretPoint.x, point.y - seen.fretPoint.y) > kFretNudge && !between_rows(menu, kind, point)) dim_menu(menu, kind, seen);
+    }
+    if (kind == MenuKind::Songs) {
+        if (!bar_mouse(menu, player, seen, point, m.pressed && settled, held, now)) songs_mouse(menu, player, seen, point, moved, m.pressed && settled, held, row, now);
+        return;
+    }
+    if (row >= 0 && !settingOpen) choose_row(menu, row);
     if (!m.pressed || !settled) return;
 
     if (kind == MenuKind::Setting && row < 0) {  // a category on the left
@@ -366,11 +596,6 @@ static void menu_mouse(Il2CppObject* menu) {
     }
     if (row < 0) return;
 
-    if (kind == MenuKind::Songs && row != at<int32_t>(menu, kMenuRow)) {
-        logf("menu mouse: song row %d chosen", row + 1);
-        choose_row(menu, row);
-        return;
-    }
     if (settingOpen) {
         const bool another = row != at<int32_t>(menu, kMenuRow);
         if (!another && on_slider(menu, point)) {

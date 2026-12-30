@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.8.0
+
+- **Full scans after the first one don't read unchanged songs again.** FST remembers what it read from each
+  `song.ini` and chart in `FST/FST.scanned`, and only opens files that are new or changed. With about
+  32,000 charts that took a full scan from about 65 s to 8 s, including the game's start. The first full
+  scan with this version still reads everything. A few files are still read and compared every time, and
+  `FST_REMEMBER=0` turns it off.
+- **Rescans that find nothing new are faster**, because the song cache isn't saved again when it would come
+  out the same.
+- **`fast_scans=1` under `[options]` reads more files at a time during scans**, up to 16, however busy the
+  PC is. Off by default: it can slow down everything else on the PC while it scans, a stream included.
+- **Settings apply while the game runs.** A change to `FST.ini`, by hand or from Truss, takes effect within
+  a second, even in the middle of a song. That covers the highway layouts, the mouse in the server browser
+  and the menus, Escape to pause, the play history, the background frame cap and long paths (rescan after
+  turning those on).
+- **No highlight while the mouse is off the server list.** It comes back when the mouse returns or when
+  you move with the guitar, controller or keyboard. If you press green while it's hidden, it only comes
+  back; press again to join.
+- **The menu mouse works better in the song list (experimental, `menu_mouse=1`).**
+  - Pointing at a song only highlights it, and the preview stays with the song you clicked.
+  - Holding the button does what holding green does (setlists).
+  - The wheel moves one song at a time instead of three.
+  - The frets in the bar over the list can be clicked or held.
+  - A right-click closes search and the scoring info.
+- **The menu mouse hides the highlight in most other menus too** while it's off the rows.
+
 ## v2.7.1
 
 - **Joinable always comes first when the server browser sorts by several columns.** With joinable and

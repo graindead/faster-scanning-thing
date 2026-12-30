@@ -26,7 +26,7 @@ static constexpr uintptr_t RVA_SetCursorVisible = 0x2875af0;    // void (bool, M
 static constexpr size_t kVtable = 0x138, kSlotUpdate = 43, kSlotDraw = 40, kSlotGreen = 23, kSlotYellow = 5;
 static constexpr size_t kMenuLastFirst = 0x44,
                         kMenuNoControls = 0x9b;
-static constexpr size_t kSlFinder = 0x120, kSlSearching = 0x130, kSlRows = 0x140, kSlNoServerText = 0x188;
+static constexpr size_t kSlFinder = 0x120, kSlSearching = 0x130, kSlRows = 0x140, kSlCount = 0x158, kSlBar = 0x160, kSlNoServerText = 0x188;
 static constexpr size_t kFinderServers = 0x28;                  // List of the servers found
 static constexpr ULONGLONG kListSettleMs = 300;
 static constexpr int kRowsPerNotch = 3;
@@ -37,11 +37,14 @@ struct Vec3 { float x, y, z; };
 
 static void* menu_slot(Il2CppObject* menu, size_t slot) { return at<void*>(menu->klass, kVtable + 16 * slot); }
 
+static void* g_listClass;  // the server list's class, once two of its functions are FST's (see dim_list)
+
 static bool is_server_list(Il2CppObject* menu) {
-    return menu_slot(menu, kSlotUpdate) == (void*)(g_base + RVA_ServerListUpdate) &&
+    return menu->klass == g_listClass || (
+           menu_slot(menu, kSlotUpdate) == (void*)(g_base + RVA_ServerListUpdate) &&
            menu_slot(menu, kSlotDraw) == (void*)(g_base + RVA_ServerListDraw) &&
            menu_slot(menu, kSlotGreen) == (void*)(g_base + RVA_ServerListGreen) &&
-           menu_slot(menu, kSlotYellow) == (void*)(g_base + RVA_ServerListYellow);
+           menu_slot(menu, kSlotYellow) == (void*)(g_base + RVA_ServerListYellow));
 }
 
 static void call_slot(Il2CppObject* menu, size_t slot) {
@@ -71,7 +74,9 @@ static Il2CppObject* list_camera(Il2CppObject* menu) {
 }
 
 static bool rect_contains(Il2CppObject* rect, Vec2 point, Il2CppObject* camera) {
-    return ((bool (*)(Il2CppObject*, Vec2, Il2CppObject*, void*))(g_base + RVA_RectContainsPoint))(rect, point, camera, nullptr);
+    // The game's check misses points right on the rectangle's diagonal, so a miss is tried again half a pixel over.
+    auto in = [&](Vec2 p) { return ((bool (*)(Il2CppObject*, Vec2, Il2CppObject*, void*))(g_base + RVA_RectContainsPoint))(rect, p, camera, nullptr); };
+    return in(point) || in({point.x + 0.5f, point.y});
 }
 
 // The row of the list under a point on the screen, or -1.
@@ -314,18 +319,89 @@ struct ListChanges {
     bool settled(size_t index, ULONGLONG time) const { return index < from || time - at >= kListSettleMs; }
 };
 
+// ---- no highlight while the mouse is off the list
+// The menu still knows its highlighted row. It's only drawn without one, until the mouse is back on the
+// list or the guitar, controller or keyboard moves. Green shows it again first, instead of joining a
+// server that isn't marked.
+static struct { Il2CppObject* menu; int first, row; bool drawing; } g_dim;
+static Vec2 g_listPoint, g_fretPoint{-1000, -1000};  // the mouse, and where it was when the frets brought the highlight back
+static constexpr float kFretNudge = 20;              // pixels: a bump of the desk while playing guitar isn't a move away
+static MenuUpdateFn orig_ListDraw, orig_ListGreen;
+
+static void show_bar(Il2CppObject* menu, bool show) {
+    Il2CppObject* bar = at<Il2CppObject*>(menu, kSlBar);
+    if (unity_alive(bar)) game_SetActive(game_GetGameObject(bar, nullptr), show && at<int32_t>(menu, kSlCount) > 0, nullptr);
+}
+
+static void hk_ListDraw(Il2CppObject* menu, void* mi) {
+    if (g_dim.menu != menu) return orig_ListDraw(menu, mi);
+    const int first = at<int32_t>(menu, kMenuScroll), row = at<int32_t>(menu, kMenuRow);
+    if (!g_dim.drawing && (first != g_dim.first || row != g_dim.row)) {  // the frets moved it
+        g_dim.menu = nullptr;
+        g_fretPoint = g_listPoint;
+        show_bar(menu, true);
+        return orig_ListDraw(menu, mi);
+    }
+    struct PutBack {  // also when the game's drawing fails halfway
+        Il2CppObject* menu; int row;
+        ~PutBack() {
+            if (at<int32_t>(menu, kSlCount) == 0) row = 0;  // an empty list goes back to its top
+            put<int32_t>(menu, kMenuRow, row);
+            g_dim.first = at<int32_t>(menu, kMenuScroll);
+            g_dim.row = row;
+        }
+    } putBack{menu, row};
+    put<int32_t>(menu, kMenuRow, -1);
+    show_bar(menu, false);
+    orig_ListDraw(menu, mi);
+}
+
+struct OwnDrawing {  // FST moved the list, not the frets
+    OwnDrawing() { g_dim.drawing = true; }
+    ~OwnDrawing() { g_dim.drawing = false; }
+};
+
+static void draw_list(Il2CppObject* menu) {
+    OwnDrawing own;
+    call_slot(menu, kSlotDraw);
+}
+
+static void dim_list(Il2CppObject* menu, bool dim) {
+    if ((g_dim.menu == menu) == dim) return;
+    g_dim.menu = dim ? menu : nullptr;
+    if (!dim) show_bar(menu, true);
+    draw_list(menu);
+}
+
+static void hk_ListGreen(Il2CppObject* menu, void* mi) {
+    if (g_dim.menu != menu) return orig_ListGreen(menu, mi);
+    g_fretPoint = g_listPoint;
+    dim_list(menu, false);
+}
+
+// The game calls both through the class's table of functions, so that's where FST's go.
+static void take_list_functions(Il2CppObject* menu) {
+    if (g_listClass) return;
+    orig_ListDraw = (MenuUpdateFn)menu_slot(menu, kSlotDraw);
+    orig_ListGreen = (MenuUpdateFn)menu_slot(menu, kSlotGreen);
+    g_listClass = menu->klass;
+    put<void*>(menu->klass, kVtable + 16 * kSlotDraw, (void*)hk_ListDraw);
+    put<void*>(menu->klass, kVtable + 16 * kSlotGreen, (void*)hk_ListGreen);
+}
+
 // After the game's own update of a menu, on the game's main thread.
 static void server_list_mouse(Il2CppObject* menu) {
-    static const bool on = GetPrivateProfileIntW(L"serverlist", L"mouse", 1, g_iniPath) != 0;
-    if (!on || !is_server_list(menu)) return;
+    if (!is_server_list(menu)) return;
+    if (!g_listMouse) { dim_list(menu, false); return; }  // switched off while the mouse had put the highlight out
     static ULONGLONG lastSeen, frontSince;
-    static Vec2 lastPoint;
     static ListChanges changes;
     static float notches;
     ULONGLONG now = GetTickCount64();
     bool opened = now - lastSeen > 500;  // the first frame of the list, or the first in a while
     lastSeen = now;
+    take_list_functions(menu);
     if (!on_screen(menu)) return;
+    if (opened) dim_list(menu, false);
     Il2CppObject* finder = at<Il2CppObject*>(menu, kSlFinder);
     void* list = finder ? at<void*>(finder, kFinderServers) : nullptr;
     Il2CppObject* items = list ? at<Il2CppObject*>(list, 0x10) : nullptr;
@@ -346,7 +422,7 @@ static void server_list_mouse(Il2CppObject* menu) {
             put<int32_t>(menu, kMenuScroll, first);
             put<int32_t>(menu, kMenuRow, to - first);
         }
-        call_slot(menu, kSlotDraw);
+        draw_list(menu);
     };
     if (follow_game_sort(menu)) put_in_order(false);
     else if (!changes.same(entries, (size_t)servers)) put_in_order(true);
@@ -355,14 +431,19 @@ static void server_list_mouse(Il2CppObject* menu) {
     if (!frontSince) frontSince = now;
     if (screen_is_fading()) return;
     ListMouse m = list_mouse();
-    bool moved = !opened && (m.x != lastPoint.x || m.y != lastPoint.y);
-    lastPoint = {m.x, m.y};
+    bool moved = !opened && (m.x != g_listPoint.x || m.y != g_listPoint.y);
+    g_listPoint = {m.x, m.y};
     if (opened) notches = 0;
     if (moved) ((void (*)(bool, void*))(g_base + RVA_SetCursorVisible))(true, nullptr);
+    if (servers > 0 && (moved || m.wheel != 0 || m.pressed)) {
+        if (row_at(menu, servers, {m.x, m.y}) >= 0) { g_fretPoint = {-1000, -1000}; dim_list(menu, false); }
+        else if (moved && std::hypot(m.x - g_fretPoint.x, m.y - g_fretPoint.y) > kFretNudge) dim_list(menu, true);
+    }
     // Not the click that brought the window to the front, and only where the frets would work too
     const bool clicked = m.pressed && now - frontSince >= kListSettleMs && !at<uint8_t>(menu, kMenuNoControls);
     if (clicked && refresh && rect_contains(refresh, {m.x, m.y}, list_camera(menu))) {
         logf(at<uint8_t>(menu, kSlSearching) ? "server list: refresh clicked, but it's still searching" : "server list: refresh clicked");
+        OwnDrawing own;
         call_slot(menu, kSlotYellow);
         follow_game_sort(menu);
         return;
@@ -395,7 +476,7 @@ static void server_list_mouse(Il2CppObject* menu) {
     }
     if (first != wasFirst || row != wasRow) {
         put<int32_t>(menu, kMenuRow, row);
-        call_slot(menu, kSlotDraw);
+        draw_list(menu);
     }
     if (!clicked || under < 0) return;
     if (!changes.settled((size_t)(first + under), now)) { logf("server list: click ignored, the list had just changed"); return; }
