@@ -180,18 +180,18 @@ static std::unique_ptr<MemStore> mem_load() {
     auto bad = [](const char* why) { logf("remembered files: %s; starting over", why); return nullptr; };
     if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, d.data(), (ULONG)body, md5, 16) != 0 || memcmp(md5, d.data() + body, 16) != 0) return bad("FST.scanned is damaged");
     MemHeader h;
-    memcpy(&h, d.data(), sizeof h);
+    std::copy_n(d.data(), sizeof h, (uint8_t*)&h);  // mem_read_file has made sure there is that much
     if (memcmp(h.magic, kMemMagic, 8) != 0 || h.version != kMemVersion) return bad("FST.scanned is from another FST version");
     if (h.text > (1ull << 30) || h.chunks != (h.text + kMemChunk - 1) / kMemChunk || sizeof h + 4ull * h.chunks > body) return bad("FST.scanned doesn't add up");
     std::vector<uint32_t> packed(h.chunks);
-    if (h.chunks) memcpy(packed.data(), d.data() + sizeof h, 4 * packed.size());
+    std::copy_n(d.data() + sizeof h, 4 * packed.size(), (uint8_t*)packed.data());
     std::vector<size_t> at(h.chunks + 1, sizeof h + 4 * packed.size());
     for (size_t i = 0; i < packed.size(); i++) at[i + 1] = at[i] + packed[i];
     if (at.back() + (uint64_t)h.recs * sizeof(MemRec) != body) return bad("FST.scanned doesn't add up");
     auto m = std::make_unique<MemStore>();
     m->text.resize((size_t)h.text);
     m->recs.resize(h.recs);
-    if (h.recs) memcpy(m->recs.data(), d.data() + at.back(), m->recs.size() * sizeof(MemRec));
+    std::copy_n(d.data() + at.back(), m->recs.size() * sizeof(MemRec), (uint8_t*)m->recs.data());
     bool ok = mem_packer().each(1, h.chunks, THREAD_PRIORITY_NORMAL, [&](void* p, size_t i) {
         size_t want = std::min(kMemChunk, m->text.size() - i * kMemChunk);
         SIZE_T got = 0;

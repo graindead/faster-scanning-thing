@@ -6,6 +6,8 @@
 // At the end of every scan the game writes all of songcache.bin again. When a rescan found nothing
 // new that gives the same file, byte for byte, so FST leaves it alone if:
 //   - nobody has touched the file since this scan loaded it;
+//   - none of the songs in it has a changed song.ini or chart, or a video that came or went. The game
+//     keeps those songs where they are in its list and notes them in two lists of its own;
 //   - the scan added no song except the built-in ones (.srb), which it reads again every time;
 //   - it wrote to no song.ini;
 //   - the file has as many songs as the game now has, as many texts in each name table, and the
@@ -18,6 +20,7 @@
 static constexpr uint32_t kCacheVersion = 0x135257b;
 static constexpr uintptr_t RVA_ListChecksumTypeInfo = 0x3cae7c0;  // static field 0: the list's checksum
 static constexpr size_t kScannerCachePath = 0x88, kScannerState = 0x9c;
+static constexpr size_t kScannerNewCharts = 0x10, kScannerNewInis = 0x18;  // List<SongEntry>: cached songs to read again
 static constexpr int32_t kStateSaving = 5;
 static constexpr int kSameCheck = 32;
 static const bool g_sameEnabled = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"FST_SAMECACHE", v, 4) && v[0] == L'0'); }();
@@ -68,10 +71,10 @@ static bool name_counts(int32_t (&out)[kNameTables]) {
 
 static bool parse_cache(const uint8_t* p, size_t n, CacheFacts& f) {
     const uint8_t* const e = p + n;
-    auto i32 = [&](int32_t& v) { if (e - p < 4) return false; memcpy(&v, p, 4); p += 4; return true; };
+    auto i32 = [&](int32_t& v) { if (e - p < 4) return false; std::copy_n(p, 4, (uint8_t*)&v); p += 4; return true; };
     int32_t version;
     if (!i32(version) || (uint32_t)version != kCacheVersion || e - p < 16) return false;
-    memcpy(f.checksum, p, 16);
+    std::copy_n(p, 16, f.checksum);
     p += 16;
     for (int t = 0; t < kNameTables; t++) {
         if (p == e || *p++ != t || !i32(f.names[t]) || f.names[t] < 0) return false;
@@ -104,7 +107,12 @@ static bool read_cache_facts(const std::u16string& path, CacheFacts& f) {
 }
 
 // Called when the scan's cache load is done, and when its folder loop starts.
-static void same_loaded(Il2CppObject* scanner) { t_same = {}; t_same.known = g_sameEnabled && !g_sameOff && cache_file(scanner, t_same.file); }
+static void same_loaded(Il2CppObject* scanner) {
+    t_same = {};
+    for (size_t list : {kScannerNewCharts, kScannerNewInis})
+        if (Il2CppObject* songs = at<Il2CppObject*>(scanner, list); !songs || at<int32_t>(songs, 0x18) != 0) return;
+    t_same.known = g_sameEnabled && !g_sameOff && cache_file(scanner, t_same.file);
+}
 static void same_loop() { t_same.before = library_size(); }
 
 static bool same_cache_checked(Il2CppObject* scanner, const SameCache& s) {

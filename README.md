@@ -410,7 +410,7 @@ that's a length check and a byte comparison, so FST does that directly.
 threads just before that step and hands the results over as the game asks for them.
 
 **An unchanged cache.** The game saves the whole song cache after every rescan. FST skips that if the
-file would come out the same: the scan added no songs and wrote to no `song.ini`, nothing else has
+file would come out the same: no song was added or changed, the scan wrote to no `song.ini`, nothing else has
 touched the file, and its number of songs, names and overall fingerprint match what the game has. The first time,
 and now and then after that, the game saves it anyway and FST compares the two files; if they differ,
 the cache is saved after every scan again. `FST_SAMECACHE=0` turns this off.

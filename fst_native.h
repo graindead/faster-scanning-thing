@@ -266,7 +266,7 @@ static bool hk_ChartStep(Il2CppObject* scanner, Il2CppObject* song, void* mi) {
         return false;
     }
     bool ok;
-    if (mem) {  // what ComputeChecksum does with the chart's MD5
+    if (mem && at<Il2CppObject*>(song, kSeScores)) {  // what ComputeChecksum does with the chart's MD5
         Il2CppObject* scores = at<Il2CppObject*>(song, kSeScores);
         std::copy_n(mem->md5, 16, (uint8_t*)song + kSeChecksum);
         std::copy_n(mem->md5, 16, (uint8_t*)scores + kScoresChecksum);

@@ -229,6 +229,7 @@ static void click_profile(Il2CppObject* menu, Il2CppObject* owner, Vec2 point) {
 }
 
 struct MenuSeen {
+    void* klass = nullptr;  // the menu's: another menu can be made where an old one was
     int last = 0; ULONGLONG opened = 0; Vec2 point{}; float notches = 0; bool dragging = false;
     bool dim = false; size_t hiddenBar = 0;  // the field of the bar that's off
     int dimRow = 0, dimFirst = 0;
@@ -349,8 +350,8 @@ static Il2CppObject* g_greenTaken;
 static void hk_MenuGreen(Il2CppObject* menu, void* mi) {
     g_greenTaken = nullptr;
     auto it = g_menus.find(menu);
-    const bool elsewhere = it != g_menus.end() && it->second.hover >= 0 && it->second.hover != at<int32_t>(menu, kMenuRow);
-    if (it == g_menus.end() || (!it->second.dim && !elsewhere)) return g_greens[menu->klass].down(menu, mi);
+    const bool elsewhere = it != g_menus.end() && it->second.klass == menu->klass && it->second.hover >= 0 && it->second.hover != at<int32_t>(menu, kMenuRow);
+    if (it == g_menus.end() || it->second.klass != menu->klass || (!it->second.dim && !elsewhere)) return g_greens[menu->klass].down(menu, mi);
     it->second.fretPoint = it->second.point;
     light_menu(menu, it->second);
     end_hover(menu, it->second);
@@ -427,6 +428,7 @@ static void menu_mouse(Il2CppObject* menu) {
     if (!g_menuMouse) {  // switched off: a menu the mouse had changed goes back to how the game has it
         if (g_list.menu == menu) close_list();
         if (auto it = g_menus.find(menu); it != g_menus.end()) {
+            if (it->second.klass != menu->klass) { g_menus.erase(it); return; }
             light_menu(menu, it->second);
             end_hover(menu, it->second);
             if (it->second.barLit >= 0) light_bar(menu, it->second, -1);
@@ -446,12 +448,14 @@ static void menu_mouse(Il2CppObject* menu) {
     if (g_menus.size() > 64)  // the game makes new menus each time it loads them
         for (auto it = g_menus.begin(); it != g_menus.end();) it = frame - it->second.last > kFramesAway ? g_menus.erase(it) : std::next(it);
     MenuSeen& seen = g_menus[menu];
+    if (seen.klass != menu->klass) { seen = {}; seen.klass = menu->klass; }
     const bool opened = !seen.opened || frame - seen.last > kFramesAway;
     if (opened) {
         light_menu(menu, seen);
         end_hover(menu, seen);
         if (seen.barLit >= 0) light_bar(menu, seen, -1);
         seen = {};
+        seen.klass = menu->klass;
         seen.opened = now;
     }
     seen.last = frame;

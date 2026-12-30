@@ -287,7 +287,7 @@ static SRWLOCK g_pinLock = SRWLOCK_INIT;
 static std::unordered_map<Il2CppObject*, uint32_t> g_pinned;  // outer pools kept alive so cached addresses stay valid
 static std::atomic<uint64_t> g_getFast{0}, g_getOrig{0};
 
-template <class T> static inline T at(const void* p, size_t off) { return *(T*)((const uint8_t*)p + off); }
+template <class T> static inline T at(const void* p, size_t off) { return *static_cast<const T*>(static_cast<const void*>((const uint8_t*)p + off)); }
 
 // Debug only (FST_COUNT_TYPES=1): count how many objects of each class the
 // game takes from its pools during a full scan, logged when the scan ends.
@@ -673,7 +673,7 @@ struct Option {
         return env && GetEnvironmentVariableW(env, v, 4) && v[0] == L'0';
     }
     // True when it wasn't so before.
-    bool read() {
+    bool refresh() {
         const bool now = !env_off() && GetPrivateProfileIntW(section, key, unless_set, g_iniPath) != 0;
         return on.exchange(now) != now;
     }
@@ -1228,7 +1228,7 @@ static DWORD WINAPI settings_thread(void*) {
         before = now;
         if (!settled || now == used || !readable()) continue;
         for (Option* o : kOptions)
-            if (o->read()) {
+            if (o->refresh()) {
                 if (o == &g_longPaths) apply_long_paths();
                 else logf("FST.ini changed: %ls %s", o->key, *o ? "on" : "off");
             }
@@ -1243,7 +1243,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         open_files(inst);
         if (g_log) { fputc(0xEF, g_log), fputc(0xBB, g_log), fputc(0xBF, g_log); }  // UTF-8 BOM, so viewers don't garble non-English names
         logf("Faster Scanning Thing %s loaded", kVersion);
-        for (Option* o : kOptions) o->read();
+        for (Option* o : kOptions) o->refresh();
         enable_long_paths();
 #ifndef FST_ONLY_F9
         start_plays();

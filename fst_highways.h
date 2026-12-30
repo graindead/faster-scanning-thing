@@ -70,12 +70,12 @@ static constexpr float kVersusStackBottom = 0.42f;
 // layout2, layout3 and layout4 in FST.ini. Up to v2.3.0 there was one choice for all, "layout",
 // which still counts for the sizes without one of their own.
 static int read_layouts() {  // one digit for each number of players
-    auto read = [](const wchar_t* key, int none) {
+    auto choice = [](const wchar_t* key, int none) {
         int v = (int)GetPrivateProfileIntW(L"highways", key, none, g_iniPath);
         return v >= 0 && v < kLayoutCount ? v : none;
     };
-    int all = read(L"layout", kLayoutGame);
-    return read(L"layout2", all) * 100 + read(L"layout3", all) * 10 + read(L"layout4", all);
+    int all = choice(L"layout", kLayoutGame);
+    return choice(L"layout2", all) * 100 + choice(L"layout3", all) * 10 + choice(L"layout4", all);
 }
 
 static std::atomic<int> g_layoutsRead{-1};  // from a changed FST.ini, for the main thread to take; -1: nothing new
